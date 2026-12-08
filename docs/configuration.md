@@ -36,7 +36,7 @@ signer name, and the suffix is the configuration item:
 
 | Item | Required | Default | Notes |
 | --- | --- | --- | --- |
-| `-cn` | No | pod name | Common name. Must resolve to the verified identity of the pod, unless `--allow-unverified-identities` is set. Maximum 64 characters (RFC 5280). The default is empty when the pod name is longer than 64 characters. |
+| `-cn` | No | pod name | Common name. Must be in the verified identity set, or, while `--require-namespaced-identities` is off, equal to the default common name. `--allow-unverified-identities` turns this check off. Maximum 64 characters (RFC 5280). The default is empty when the pod name is longer than 64 characters. With `--require-namespaced-identities` there is no default common name. |
 | `-san` | No | `<pod>.<ns>.pod.<fqdn>,<pod>.<ns>.svc.<fqdn>` | Comma-separated DNS SANs. Subject to the identity constraints. The signer omits the default when a label of the pod name is longer than 63 characters. |
 | `-ip-san` | No | *(empty)* | Comma-separated IP SANs. An IP address has no verified derivation, so the signer **denies it by default**. It requires `--allow-unverified-identities`. |
 | `-eku` | No | `server` | Extended key usage. The tokens are `server`, `client`, or both. Add `client` to request client authentication. |
@@ -59,13 +59,19 @@ placeholders are useful in `cn`, `san` and `uris`:
 ```yaml
                   userAnnotations:
                     example.org/signer-cn: "${pod.name}.${pod.namespace}.svc.${cluster.fqdn}"
-                    example.org/signer-san: "${pod.name}.${pod.namespace}.svc,${pod.serviceAccountName}.${pod.namespace}"
+                    example.org/signer-san: "${pod.name}.${pod.namespace}.svc.${cluster.fqdn}"
                     example.org/signer-uris: "spiffe://${cluster.fqdn}/ns/${pod.namespace}/sa/${pod.serviceAccountName}"
 ```
 
-Each variable comes from a `PodCertificateRequest` field that kubelet sets and
-the apiserver verifies. No variable comes from user-controlled input. Thus a
-workload can interpolate only its **own** verified identity:
+These values are in the verified identity set with and without
+`--require-namespaced-identities`.
+[`examples/workload-pod-namespaced.yaml`](https://github.com/rafpe/pod-certificate-signer/blob/main/examples/workload-pod-namespaced.yaml)
+uses them.
+
+Each variable resolves from a `PodCertificateRequest` field that kubelet sets
+and the apiserver verifies, or from `--cluster-fqdn`. The pod author chooses the
+pod name and the service account, so a variable records where a value comes
+from, not who owns it:
 
 | Variable | Value |
 | --- | --- |
@@ -88,9 +94,9 @@ and the full name a maximum of 253. The signer does not support wildcard SANs.
 > `signer.enable_annotation_interpolation: true`). Releases before 2.3.0 shipped
 > it disabled. All configurations that worked before continue to work. The flag
 > only selects whether the signer resolves or rejects a value that contains
-> `${...}`. The signer still compares resolved values to the verified identity of
-> the pod by exact string equality. Thus **no identity becomes available that
-> was not available before**. See
+> `${...}`. The signer compares a resolved value as it compares a literal value
+> (see [What the signer compares](#what-the-signer-compares)). Turning it on adds
+> no member to the verified identity set. See
 > [What bounds interpolation](#what-bounds-interpolation) below and
 > [ADR-0002](adr/0002-annotation-interpolation-on-by-default.md). To restore the
 > previous behavior, set `signer.enable_annotation_interpolation: false`
@@ -106,40 +112,33 @@ think that the second property is the function of this feature flag.
 1. **Where values come from.** The variable table above is the full list. Each
    entry resolves from a `PodCertificateRequest` spec field that kubelet sets and
    kube-apiserver verifies. The exception is `${cluster.fqdn}`, which comes from
-   the `--cluster-fqdn` value of the operator. No user-controlled input gets
-   into a value. Expansion is a single pass and is not recursive. A resolved
+   the `--cluster-fqdn` value of the operator. The literal text around the
+   placeholders comes from the pod author. Expansion is a single pass and is not
+   recursive. A resolved
    value cannot contain `${...}`, because Kubernetes object names and UIDs
    cannot contain it.
-2. **What the signer compares the resolved value to.** Each expanded `cn`, `san`
-   and `uris` value must be an exact string member of the
-   [verified-identity allowlist](#identity-constraints). The comparison is
-   **exact string equality**. It is never a prefix or pattern match. Thus the
-   signer denies `${pod.name}.evil.example.com`, although its first part is a
-   name that the pod owns.
+2. **What the signer compares the resolved value to.** The signer compares an
+   expanded `cn`, `san` or `uris` value as
+   [What the signer compares](#what-the-signer-compares) describes, including the
+   default common name exception. The comparison is exact string equality, not
+   a prefix or pattern match. With `--allow-unverified-identities` off, the
+   signer denies `${pod.name}.evil.example.com`, although its first part is the
+   pod name.
 
-Thus the signer compares an interpolated value **in the same way as a literal
-value**. The comparison uses set membership, and the source of the string has no
-effect.
-Interpolation gives a pod no identity that it does not already own. It gives
+Interpolation adds no value to the verified identity set. It gives
 portability: one pod template works in different namespaces and clusters. It also
 gives values for each pod, such as `${pod.name}`. A shared Deployment cannot
 contain such values as literals.
 
 > [!IMPORTANT]
 > **The security gate is `--allow-unverified-identities`, not this flag.** That
-> setting controls whether a pod can claim an identity that it does not own.
+> setting controls whether the signer checks values against the verified
+> identity set.
 > `--enable-annotation-interpolation` only controls whether the signer resolves
 > or rejects `${...}` in a value. It does not replace the identity constraints
 > and does not make them weaker.
 
-A pod can **claim** these identities through interpolation:
-
-- its name, `<pod>.<ns>`, and its canonical Kubernetes DNS forms
-- its SPIFFE ID
-- the short DNS form `<sa>.<ns>` and the SPIFFE ID of its service account
-
-`${node.name}` and `${pod.uid}` resolve, but a pod **cannot claim** them as a
-subject. A node identity belongs to the kubelet, and a UID is an opaque token.
+No derivation of the set uses `${node.name}` or `${pod.uid}`.
 [ADR-0001](adr/0001-verified-identity-allowlist-boundary.md) records the limits
 of this set. It also records which forms are excluded and why.
 
@@ -147,7 +146,9 @@ of this set. It also records which forms are excluded and why.
 
 [KEP-4317](https://github.com/kubernetes/enhancements/tree/master/keps/sig-auth/4317-pod-certificates) says that a pod author can request DNS and IP SANs, and
 that kubelet puts them in the PKCS#10 CSR of the `PodCertificateRequest`. At this time,
-kubelet generates empty CSRs. The controller supports this change behind
+kubelet sends a CSR that carries the public key and a signature, and no SANs.
+The signer reads only the public key, the DNS names and the IP addresses of a
+CSR. It ignores the subject, URIs, email addresses and other extensions. The controller supports this change behind
 `--honor-csr-sans` (Helm: `signer.honor_csr_sans`, disabled by default). When the
 flag is enabled, the signer uses CSR-requested DNS and IP SANs. A `san` or
 `ip-san` annotation overrides them.
@@ -155,7 +156,7 @@ flag is enabled, the signer uses CSR-requested DNS and IP SANs. A `san` or
 CSR SANs are subject to the [identity constraints](#identity-constraints).
 Unless `--allow-unverified-identities` is set, these rules apply:
 
-- A CSR-requested DNS SAN must resolve to a verified pod identity.
+- A CSR-requested DNS SAN must be in the verified identity set.
 - The signer denies CSR-requested IP SANs, because an IP address has no verified
   derivation.
 
@@ -203,40 +204,263 @@ misconfiguration. It denies the request and does not fall back to the pod.
 
 ## Identity constraints
 
-> [!IMPORTANT]
-> By default, the signer issues certificates only for the **verified identity
-> of the requesting pod**. The signer accepts a `cn`, `san` or `uris` value only
-> when it resolves to an identity from the apiserver-verified
-> `PodCertificateRequest` fields. These identities are:
->
-> - the name of the pod, and `<pod>.<ns>`
-> - its canonical Kubernetes DNS forms (`<pod>.<ns>.pod[.<fqdn>]`,
->   `<pod>.<ns>.svc[.<fqdn>]`)
-> - its SPIFFE ID
-> - its service account (`<sa>.<ns>` and the service account SPIFFE ID)
->
-> The signer **denies** all other values. Thus a pod author cannot get a
-> certificate for an identity that the pod does not own. Examples are
-> `kubernetes.default.svc` and the service of a different team.
+This section is the reference for what the signer compares before it signs.
+The other documents link here.
 
-A value on a pod template is the same for every replica. Thus, to set an
-identity for each pod, use `${...}` interpolation of verified fields (see above).
-The signer denies a literal `cn` that is not the verified identity of the pod.
-`node.name` and `pod.uid` are available for interpolation, but a pod **cannot
-claim** them as a certificate subject. A node identity belongs to the kubelet,
-and a UID is opaque. `ip-san` values have no verified derivation, and the signer
-denies them.
+With `--allow-unverified-identities` off (the default), the signer compares the
+requested values with the **verified identity set** of the request. It builds
+the set from `spec.podName`, `metadata.namespace` and
+`spec.serviceAccountName` of the `PodCertificateRequest`, which kube-apiserver
+verifies, and from `--cluster-fqdn`. The pod author chooses the pod name and
+the service account, so the set records where a value comes from. It does not
+say which workload a name belongs to. The first value that fails a check
+denies the whole request.
 
-**Escape hatch (not recommended).** To remove these constraints, start the
-controller with `--allow-unverified-identities` (Helm:
-`signer.allow_unverified_identities: true`). The signer then accepts any literal
-`cn`/`san`/`ip-san`/`uris` value. Use this flag only when a
-`ValidatingAdmissionPolicy` (or equivalent) already limits the annotations that
-workloads can set.
+### Verified identity set
+
+| Member | `--require-namespaced-identities` off (default in 3.2.1) | `--require-namespaced-identities` on |
+| --- | --- | --- |
+| `<pod>.<ns>.pod.<fqdn>`, `<pod>.<ns>.svc.<fqdn>` | yes | yes |
+| `spiffe://<fqdn>/ns/<ns>/pod/<pod>`, `spiffe://<fqdn>/ns/<ns>/sa/<sa>` | yes | yes |
+| `<pod>.<ns>.pod`, `<pod>.<ns>.svc` | yes | no |
+| `<pod>` (bare pod name), `<pod>.<ns>` | yes when the pod name has no dot | no |
+| `<sa>.<ns>` | yes when the service-account name has no dot | no |
+
+The set is a set of strings. 3.2.1 removes three **derivations** for names
+with a dot: the bare pod name, `<pod>.<ns>` and `<sa>.<ns>`. It does not remove
+a string that another derivation of the same request produces. For example, a
+pod named `api.prod` in namespace `prod` that runs as the service account `api`
+gets `api.prod` from `<sa>.<ns>`. The default common name is a separate
+exception (see the next table).
+
+### What the signer compares
+
+| Field | Input path | Flag off | Flag on | Comparison |
+| --- | --- | --- | --- | --- |
+| `cn` | the selected `cn` value (see "Sources" below) | a member of the set, or equal to the default common name | a member of the set | the exact string after `${...}` resolution; at most 64 characters |
+| `cn` | default (no `cn` value) | the pod name; none when the pod name is longer than 64 characters | none | not compared |
+| `cn` | CSR | not read | not read | — |
+| DNS SAN | the selected `san` value | a member of the set | a member of the set | the exact string after resolution, after the DNS syntax check (labels at most 63 characters, name at most 253) |
+| DNS SAN | CSR DNS names, selected with `--honor-csr-sans` (off by default) when there is no `san` value | a member of the set | a member of the set | as above |
+| DNS SAN | default (no `san` value and no selected CSR DNS name) | `<pod>.<ns>.pod.<fqdn>` and `<pod>.<ns>.svc.<fqdn>` | the same | DNS syntax check. When a label of the pod name is longer than 63 characters, the signer omits both; when the request is then signed, the controller calls the event recorder for a `DefaultSANSkipped` Warning, and when it is denied, the denial message carries the reason. When a default name is longer than 253 characters, the request is denied. |
+| URI SAN | the selected `uris` value | a member of the set | a member of the set | the string of the parsed URL |
+| URI SAN | CSR | not read | not read | — |
+| IP SAN | the selected `ip-san` value; CSR IP addresses with `--honor-csr-sans` | denied | denied | denied before parsing |
+| SAN present | — | not required: a request with a common name and no SAN can be signed | at least one DNS or URI SAN is required | — |
+
+**Sources.** For each key (`cn`, `san`, `uris`, `ip-san`), the signer selects
+the request `userAnnotations` value, and when the request has no such key and
+`--allow-pod-annotations` is on, the pod annotation. A `san` value takes
+precedence over CSR DNS names, and an `ip-san` value over CSR IP addresses. The
+CSR subject, URIs, email addresses and other extensions are not read.
+
+**Order of checks.** DNS SANs get the DNS syntax check, and URI SANs the URI
+parse, before the identity comparison; a value that fails both gets the syntax
+reason (for example, a short name with a label longer than 63 characters gets
+the label length reason). The `cn` length is checked after the identity
+comparison. IP SANs are denied before parsing. With the flag on, the SAN
+presence check runs after all fields are selected.
+
+**Denial reasons.** With the flag off: `... is not derived from a verified pod
+identity; build it from ${...} interpolation of verified fields, or start the
+controller with --allow-unverified-identities`. With the flag on: `... is a
+short name, and --require-namespaced-identities denies it; ...` for a short
+spelling of the request, and `... is not derived from a verified pod identity;
+...` for other values. Each flag-on reason names the field to replace or
+remove. It suggests `${...}` values when interpolation is on, and the resolved
+values of the request when it is off.
+
+### Flag combinations and start checks
+
+| `--allow-unverified-identities` | `--require-namespaced-identities` | Result |
+| --- | --- | --- |
+| off (default) | off (default) | The flag-off column above. |
+| off | on | The flag-on column above. |
+| on | off | No set. The signer signs values that pass the syntax and parse checks and the certificate encoding. |
+| on | on | The controller does not start. The chart does not render. |
+
+The controller does not start with `--require-namespaced-identities` on when
+the cluster FQDN ends in a `pod` or `svc` label. With the flag off, it starts
+and logs a warning for such a cluster FQDN. With
+`--allow-unverified-identities` on, it logs a warning about 4.0.0. Both
+warnings log at error level. They are visible at `--zap-log-level` (Helm
+`log.level`) `debug`, `info` (the default) and `error`, and hidden at `panic`.
+`warn` is not an accepted value.
+
+The chart renders `--require-namespaced-identities=true` when
+`signer.require_namespaced_identities` is true, and no argument otherwise. The
+chart reads both identity values as the binary reads a boolean flag, so the
+string `"false"` is false. `values.yaml` does not set the key: a missing key is
+false, and any other value than a boolean spelling, `null` included, fails the
+render. The flag needs the 3.2.1 image. An image pinned to
+3.2.0 exits on the unknown flag. Update or clear an `image.tag` pin before you
+turn the flag on.
+
+A packaged chart sets `appVersion` to its release tag, so a `helm upgrade` to
+a released chart without an `image.tag` pin gets the image of that release.
+The chart in this repository (the source chart) has `appVersion: "latest"`. A
+`helm upgrade` from 3.2.0 to the source chart with `--reuse-values` and without
+an `image.tag` pin moves the image to `ghcr.io/rafpe/pod-certificate-signer:latest`.
+The arguments stay the same. Set `image.tag` when you test with the source
+chart.
+
+**Deprecation notice.** With both flags off, when the issued certificate holds
+a short spelling of the request as a DNS SAN or as a requested `cn` (also a
+`cn` equal to a dotted default common name), the controller calls the event
+recorder for a `ShortIdentityDeprecated` Warning and logs it. The default
+common name alone does not cause the notice. The call comes after the Issued
+status write persisted. The recorder sends events asynchronously, so the API
+server can receive the Warning before the Issued event, or lose it. A lost
+event does not change issuance.
+
+[ADR-0001](adr/0001-verified-identity-allowlist-boundary.md) and
+[ADR-0008](adr/0008-single-label-short-identity-forms.md) record the decisions.
+
+### Limits of the comparison
+
+The comparison is a string comparison inside one signer configuration. These
+limits apply. The list is not complete.
+
+With the flag off:
+
+1. The signer issues a short name to pods in more than one namespace. It
+   issues `api` to a pod named `api` in any namespace, and `web-0.nginx` to a
+   pod or service account `web-0` in a namespace named `nginx`. The same
+   spelling can name a pod `web-0` under a headless Service `nginx` in another
+   namespace, or a name in a private DNS zone that ends in `pod` or `svc`. It
+   issues `example.com` to a pod `example` in a namespace named `com`.
+2. The default common name is the pod name, also with a dot, when the pod name
+   has at most 64 characters, and a requested `cn` equal to it is accepted.
+3. With a cluster FQDN that ends in `pod` or `svc`, the signer can issue the
+   same DNS name as a short form to a pod with a dotted name and as a full name
+   to a pod in another namespace.
+4. A request can be signed with a common name and no SAN, when the default DNS
+   SANs are omitted, the request asks for no SAN, and a common name is set. Some TLS clients check the
+   common name when there is no DNS SAN.
+
+With the flag on, limits 1 to 4 do not apply in the form above. A certificate
+can still have no DNS SAN when it has a URI SAN. These limits apply in both
+modes:
+
+5. The DNS names under the cluster FQDN derive from the pod name. The signer
+   issues `kubernetes.default.svc.<fqdn>` to a pod named `kubernetes` in
+   namespace `default`, the name of a pod under a headless Service to a pod
+   named like it, and an IP-style pod name to a pod named like it.
+6. SPIFFE IDs use names, not UIDs. Pods that run as the same service account
+   get the same service-account SPIFFE ID, and so does a new object with the
+   same name.
+7. The signer does not control how a client resolves a name (search suffixes,
+   `ndots`), which other CAs it trusts, or which other zones use the cluster
+   domain.
+8. The comparison uses the resolved value. It does not depend on which
+   placeholders or literals produced it.
+
+### Issued certificates and containment
+
+A release, a flag change or an admission policy changes new signing. It does
+not change a certificate that the signer already signed: its `notBefore` and
+`notAfter` stay as signed. Whether a relying party accepts it depends on that
+party's trust and checks. The validity interval is the `duration` annotation
+(default `24h`), limited by the `maxExpirationSeconds` of the request. The controller keeps previous CAs in the
+ClusterTrustBundle (`--max-previous-ca-certs`, default 2), so a CA rotation
+keeps the old CA in the bundle.
+
+1. **Find candidates.** A `signed` audit record is a signing attempt. Its
+   follow-up record, with the same fingerprint, is `published` (the API server
+   accepted the certificate), `superseded` (not published), or `unknown` (the
+   status write may have committed). This command lists each signed attempt
+   with its follow-up event, and each follow-up whose signed record is not in
+   the input:
+
+   ```sh
+   jq -sc '
+     map(select(.kind=="CertificateAuditRecord")) as $all
+     | ($all | map(select(.event=="published" or .event=="superseded" or .event=="unknown"))
+             | map({key: .certificate.fingerprint, value: .event}) | from_entries) as $follow
+     | ($all | map(select(.event=="signed") | .certificate.fingerprint)) as $signed
+     | ($all | map(select(.event=="signed"))
+             | map({ns: .request.namespace, pcr: .request.name, requestUID: .request.uid,
+                    pod: .workload.pod.name, sa: .workload.serviceAccount.name,
+                    cn: .certificate.commonName, dns: .certificate.dnsNames,
+                    fingerprint: .certificate.fingerprint, notAfter: .certificate.notAfter,
+                    followUp: ($follow[.certificate.fingerprint] // "none")})[]),
+       ($all | map(select((.event=="published" or .event=="superseded" or .event=="unknown")
+                          and ((.certificate.fingerprint as $f | $signed | index($f)) == null)))
+             | map({ns: .request.namespace, pcr: .request.name, requestUID: .request.uid,
+                    fingerprint: .certificate.fingerprint, followUp: .event,
+                    signedRecord: "missing"})[])' signer-stdout.jsonl
+   ```
+
+   Filter the output for the names in question in `cn` and `dns`. Confirm each
+   candidate whose follow-up is `unknown` or `none`, and each follow-up without
+   a signed record, against the request status or the API server audit log.
+   Missing records do not prove that no certificate exists: audit can be off
+   (`audit.enabled`), the signer drops a record that it cannot write in time,
+   collection can lose lines, and releases before 3.2.0 write no records.
+   3.1.0 logs an `issued certificate` line with `commonName` and `dnsNames` at
+   info level on stderr. 2.0.0 to 3.0.1 log `Successfully issued certificate`
+   without these fields.
+2. **Stop refresh.** Delete the pods that hold the certificates, or remove the
+   `podCertificate` volume.
+3. **Remove trust in the old CA**, when a certificate must stop validating
+   before its `notAfter`. Rotate to a new CA with a **new key pair**. Let the
+   workloads get certificates from the new CA. Then set
+   `--max-previous-ca-certs=0` and remove the old CA from the other trust stores
+   of the relying parties. A relying party stops accepting a certificate from
+   the old CA for new validations after it reloads its trust; kubelet updates a
+   projected bundle with a delay (see [Operations](operations.md)). An
+   established TLS connection is not closed by this. This also removes trust in
+   all other certificates from the old CA.
+
+### Compatibility: pod and service-account names with dots (3.2.1)
+
+With `--allow-unverified-identities` and `--require-namespaced-identities` off,
+3.2.1 removes the three derivations above for names with a dot. A request that asks for such a string is denied
+unless another derivation of the request produces the same string, or the
+value is a `cn` equal to the default common name. One denied value denies the
+whole request: a pod that runs as the service account `team.api` and requests
+`${pod.name}.${pod.namespace}.svc,${pod.serviceAccountName}.${pod.namespace}`
+gets no certificate. The default certificate does not change.
+
+To migrate, remove the short form from the request. Use
+`${pod.name}.${pod.namespace}.svc.${cluster.fqdn}` and the SPIFFE ID of the
+service account instead. These values also pass with the flag on, within the
+length limits.
+
+### Moving to `--require-namespaced-identities` (4.0.0 default)
+
+Turn the flag on before 4.0.0 to find the workloads that it affects:
+
+- Use the 3.2.1 image or later.
+- The default certificate has no common name, and Go then marks the SAN
+  extension critical (RFC 5280). A peer that reads or authorizes the common
+  name must change, or the workload sets `cn` to
+  `${pod.name}.${pod.namespace}.svc.${cluster.fqdn}` within 64 characters.
+- A request for a short spelling is denied. The `ShortIdentityDeprecated`
+  events show some of these workloads beforehand. They are best-effort, and
+  they do not appear with `--allow-unverified-identities`.
+  `examples/workload-pod.yaml` requests `<pod>.<ns>.svc` and `<sa>.<ns>`, so it
+  is denied with the flag on.
+- A certificate needs a DNS or URI SAN. A pod with a label longer than 63
+  characters in its name has no default DNS SAN, so it needs a SPIFFE ID in the
+  `uris` annotation.
+- Turn off `--allow-unverified-identities`, or set
+  `--require-namespaced-identities=false` explicitly before you upgrade to
+  4.0.0.
+- Check that the cluster FQDN does not end in `pod` or `svc`.
+
+**Escape hatch (not recommended).** `--allow-unverified-identities` (Helm:
+`signer.allow_unverified_identities: true`) turns off the verified identity
+set. Use it with an **authorization** policy that limits which identities each
+workload can request, on the input paths that are on: the request
+`userAnnotations`, the pod annotations while `--allow-pod-annotations` is on,
+and the CSR while `--honor-csr-sans` is on. The chart DNS SAN policy
+(`admissionPolicies.dnsSANValidation`) checks syntax. It is not an
+authorization policy.
 
 > [!WARNING]
-> **Breaking change.** Earlier releases issued certificates for any literal
-> `cn`/`san`/`ip-san`/`uris` value. They also included `clientAuth` in the
+> **Breaking change (2.0.0).** Earlier releases did not compare literal
+> `cn`/`san`/`ip-san`/`uris` values with a verified identity set. They also included `clientAuth` in the
 > default extended key usage. Both defaults changed. The signer now denies
 > unverified identities, and the default EKU is only `serverAuth`. To restore
 > the previous behavior, set `signer.allow_unverified_identities: true` **and**
@@ -251,8 +475,10 @@ contains a `ValidatingAdmissionPolicy` and binding that you can apply as they
 are. At admission time, they control which pods can set signer-prefixed
 `userAnnotations`:
 
-- `cn`, `san`, `ip-san` and `uris` claim an identity. The policy rejects them
-  unless the namespace of the pod has an allowlist label. This also applies to
+- `cn`, `san`, `ip-san` and `uris` request an identity. The policy rejects them
+  unless the namespace of the pod has an allowlist label. It limits which
+  namespaces can request identities. It does not limit which identity a pod in
+  an allowed namespace requests, and it does not cover CSR SANs. This also applies to
   the deprecated pod `annotations` path. That path is on by default and is
   otherwise an open bypass. `--allow-pod-annotations=false` closes it at the
   signer instead.
@@ -266,9 +492,10 @@ which extended key usages a workload can request: `server`, `client`, or both.
 Thus you can limit client-auth certificates to specific namespaces.
 
 **When to use it.** If you enable `--allow-unverified-identities`, this policy
-replaces the protection that you removed. Without it, any pod author can request
-a certificate for any name. Also apply it with the default constraints, as
-defense in depth. Admission rejects a bad pod immediately with an error. Without
+alone does not replace the verified identity set: within an allowed namespace,
+a pod author can still request any name. Add rules that limit the values each
+workload can request. Also apply it with the default constraints, as defense
+in depth. Admission rejects a bad pod immediately with an error. Without
 the policy, the volume does not mount, and you must find the `Denied` request.
 
 ### Preventive DNS SAN admission policy
@@ -312,8 +539,9 @@ for the operator.
 This policy adds defense in depth. It does not replace signer validation. The
 signer validates annotation, CSR, and generated DNS SANs after it selects the
 source. It does this both with the default constraints and with
-`--allow-unverified-identities`. That flag only removes the ownership check. It
-never permits malformed DNS identities.
+`--allow-unverified-identities`. That flag only turns off the verified identity
+set. It does not permit malformed DNS identities. The policy is a syntax check,
+not an authorization policy.
 
 ## Validation rules
 
@@ -343,7 +571,7 @@ The controller does these validations by default:
      have `keyEncipherment`.
    - Each selected DNS SAN is a DNS-1123 subdomain. Each label has a maximum of
      63 characters, and the full name a maximum of 253 characters. The signer
-     rejects invalid values. It never shortens or changes them. The signer
+     rejects invalid values. It does not shorten or change them. The signer
      rejects wildcard SANs.
 
 ## Controller CLI flags
@@ -357,8 +585,12 @@ directly.
         userAnnotations do not carry. Deprecated; removed in 4.0.0. On by
         default until then; set false to close the pod-annotation path.
   -allow-unverified-identities
-        Allow cn/san/ip-san/uris values that do not resolve to the pod's verified
-        identity. Off by default.
+        Turn off the verified identity set (see "Identity constraints" in
+        docs/configuration.md). Off by default.
+  -require-namespaced-identities
+        Remove the short forms from the verified identity set and the default
+        common name (see "Identity constraints" in docs/configuration.md).
+        Needs the 3.2.1 image. Off by default; 4.0.0 turns it on.
   -audit-enabled
         Write a best-effort issuance audit record, one JSON line on stdout,
         for each signing attempt and each terminal outcome. The signer reports

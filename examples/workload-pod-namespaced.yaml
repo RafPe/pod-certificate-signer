@@ -1,0 +1,71 @@
+# Example workload for a signer that runs with --require-namespaced-identities
+# (Helm: signer.require_namespaced_identities: true). 4.0.0 turns that flag on
+# by default.
+#
+# With the flag, the signer removes the short forms (such as <pod>.<ns>.svc and
+# <sa>.<ns>) from the values it compares with, and signs no default common
+# name, so this example sets one. "Identity constraints" in
+# docs/configuration.md states the comparison.
+#
+# examples/workload-pod.yaml is the example for the default settings. It
+# requests <pod>.<ns>.svc and <sa>.<ns>, which this flag denies.
+#
+# test/hygiene checks that the signer signs this manifest, as written, in
+# namespace "default" with cluster.local, with the flag on and off. In another
+# namespace or cluster FQDN, the length limits below apply.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pcs-example-namespaced-workload
+  namespace: default
+spec:
+  restartPolicy: Never
+  containers:
+  - name: sleeper
+    image: busybox:1.37
+    command: ["sleep", "600"]
+    securityContext:
+      allowPrivilegeEscalation: false
+      runAsNonRoot: true
+      runAsUser: 65532
+      capabilities:
+        drop: ["ALL"]
+      seccompProfile:
+        type: RuntimeDefault
+    volumeMounts:
+    - name: x509
+      mountPath: /var/run/x509
+      readOnly: true
+  volumes:
+  - name: x509
+    projected:
+      sources:
+      - podCertificate:
+          keyType: ED25519
+          signerName: example.org/signer
+          credentialBundlePath: credentialbundle.pem
+          userAnnotations:
+            # The common name and the DNS SAN are the pod DNS name under the
+            # cluster FQDN. ${cluster.fqdn} follows the --cluster-fqdn of the
+            # controller. This needs a signer named example.org/signer, ${...}
+            # interpolation on, a controller that starts with its cluster FQDN,
+            # and the length limits below.
+            # Limits: a common name is at most 64 characters, a DNS label at
+            # most 63 and a DNS name at most 253. Here the common name is 57
+            # characters with namespace "default" and cluster.local. In a
+            # longer namespace it can pass 64: the signer then denies the whole
+            # request with "exceeds the 64 character limit". Remove the cn line
+            # in that case; the DNS SAN and the URI SAN still identify the pod.
+            example.org/signer-cn: "${pod.name}.${pod.namespace}.svc.${cluster.fqdn}"
+            example.org/signer-san: "${pod.name}.${pod.namespace}.svc.${cluster.fqdn}"
+            # The SPIFFE ID of the service account. A peer that checks this
+            # exact URI checks the namespace and the service account name.
+            # Other pods that run as this service account, and a new service
+            # account with the same name, can request the same ID. A certificate
+            # with this URI SAN is not by itself a conforming SPIFFE X.509-SVID.
+            example.org/signer-uris: "spiffe://${cluster.fqdn}/ns/${pod.namespace}/sa/${pod.serviceAccountName}"
+      # Optional. Mount the peer CA bundle when the application uses it to verify peers.
+      - clusterTrustBundle:
+          signerName: example.org/signer
+          labelSelector: {}
+          path: ca.crt

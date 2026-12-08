@@ -13,6 +13,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/go-logr/logr"
+
+	"github.com/rafpe/kubernetes-podcertificate-signer/internal/outcome"
 )
 
 // AnnotationSuffix names one configuration item the signer understands. Keys
@@ -126,6 +128,10 @@ type annotationResolver struct {
 	// verified is the identity allowlist, or nil when identity constraints
 	// are off.
 	verified map[string]struct{}
+	// short holds the short forms (see shortIdentities). With
+	// RequireNamespacedIdentities they name a specific denial reason, and
+	// without it they mark a value for the deprecation notice.
+	short map[string]struct{}
 	// sources records where each resolved field took its value from.
 	sources FieldSources
 }
@@ -192,7 +198,17 @@ func (r *annotationResolver) commonName(def string) (string, error) {
 		return def, nil
 	}
 	r.sources.CommonName = source
-	if err := validateVerifiedIdentities("common name", []string{cn}, r.verified); err != nil {
+	// Without RequireNamespacedIdentities, the default common name is the bare
+	// pod name, which the signer emits on its own even when the name has a dot.
+	// A cn equal to it changes nothing in the certificate, so it is accepted
+	// although verifiedIdentities omits a dotted bare name (ADR-0008). With the
+	// flag, def is empty and this exception does not apply. The exception does
+	// not make the common name safe for a host name check: a certificate can
+	// lack DNS SANs, and some clients check the common name.
+	if def != "" && cn == def {
+		return cn, nil
+	}
+	if err := r.checkIdentities("common name", fieldCN, []string{cn}); err != nil {
 		return "", r.annotationError(AnnotationSuffixCN, err)
 	}
 	return cn, nil
@@ -236,16 +252,248 @@ func (r *annotationResolver) dnsNames(defaults []string) ([]string, error) {
 	if err := validateDNSNames(names); err != nil {
 		return nil, attribute(err)
 	}
-	if err := validateVerifiedIdentities("DNS name", names, r.verified); err != nil {
+	if err := r.checkIdentities("DNS name", dnsField(r.sources.DNSNames), names); err != nil {
 		return nil, attribute(err)
 	}
 	return names, nil
 }
 
+// The input fields that a denial hint or a notice names.
+const (
+	fieldCN      = "the cn annotation"
+	fieldSAN     = "the san annotation"
+	fieldCSRDNS  = "the CSR DNS names"
+	fieldURIs    = "the uris annotation"
+	fieldDefault = "the default DNS SANs"
+)
+
+// dnsField names the input field that the DNS names came from.
+func dnsField(source Source) string {
+	switch source {
+	case SourceCSR:
+		return fieldCSRDNS
+	case SourceDefault:
+		return fieldDefault
+	default:
+		return fieldSAN
+	}
+}
+
+// checkIdentities checks values against the verified identity set. With
+// RequireNamespacedIdentities, the denial names the field to change and the
+// values that the flag accepts in it, and does not point at
+// --allow-unverified-identities, which cannot be combined with that flag.
+func (r *annotationResolver) checkIdentities(kind, field string, values []string) error {
+	if r.verified == nil {
+		return nil
+	}
+	if !r.opts.RequireNamespacedIdentities {
+		return validateVerifiedIdentities(kind, values, r.verified)
+	}
+	for _, value := range values {
+		if _, ok := r.verified[value]; ok {
+			continue
+		}
+		if _, ok := r.short[value]; ok {
+			return fmt.Errorf("%s %q is a short name, and --require-namespaced-identities denies it; %s", kind, value, r.namespacedHint(field))
+		}
+		return fmt.Errorf("%s %q is not derived from a verified pod identity; %s", kind, value, r.namespacedHint(field))
+	}
+	return nil
+}
+
+// suggestion is one value that a hint proposes: shown is the text in the hint
+// (the ${...} form when interpolation is on, the resolved value otherwise),
+// and resolved is the value the signer would compare.
+type suggestion struct{ shown, resolved string }
+
+// suggest resolves placeholder for this request.
+func (r *annotationResolver) suggest(placeholder string) suggestion {
+	resolved, err := interpolate(placeholder, r.vars, true)
+	if err != nil {
+		resolved = placeholder
+	}
+	if r.opts.EnableInterpolation {
+		return suggestion{shown: placeholder, resolved: resolved}
+	}
+	return suggestion{shown: resolved, resolved: resolved}
+}
+
+// namespacedSuggestions returns the values that a hint for field proposes,
+// each of which passes the checks of the field that receives it: the DNS
+// syntax check for a DNS name, the 64-character limit for a common name. A
+// pod name with a label over 63 characters gives no valid DNS name, and a long
+// pod or namespace name can give no common name within 64 characters; then the
+// list for that field is empty.
+func (r *annotationResolver) namespacedSuggestions(field string) []suggestion {
+	var out []suggestion
+	switch field {
+	case fieldURIs:
+		for _, p := range []string{
+			"spiffe://${cluster.fqdn}/ns/${pod.namespace}/sa/${pod.serviceAccountName}",
+			"spiffe://${cluster.fqdn}/ns/${pod.namespace}/pod/${pod.name}",
+		} {
+			out = append(out, r.suggest(p))
+		}
+	case fieldCN:
+		s := r.suggest("${pod.name}.${pod.namespace}.svc.${cluster.fqdn}")
+		if len(s.resolved) <= commonNameMaxLen {
+			out = append(out, s)
+		}
+	default:
+		for _, p := range []string{
+			"${pod.name}.${pod.namespace}.svc.${cluster.fqdn}",
+			"${pod.name}.${pod.namespace}.pod.${cluster.fqdn}",
+		} {
+			if s := r.suggest(p); validateDNSNames([]string{s.resolved}) == nil {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+func joinShown(list []suggestion) string {
+	shown := make([]string, 0, len(list))
+	for _, s := range list {
+		shown = append(shown, s.shown)
+	}
+	return strings.Join(shown, " or ")
+}
+
+// namespacedHint tells the requester which field to replace or remove, and the
+// values that RequireNamespacedIdentities accepts in it. It proposes only values
+// that pass the checks of that field.
+func (r *annotationResolver) namespacedHint(field string) string {
+	uris := joinShown(r.namespacedSuggestions(fieldURIs))
+	list := r.namespacedSuggestions(field)
+	switch field {
+	case fieldCN:
+		if len(list) == 0 {
+			return fmt.Sprintf("remove %s; no namespace-bound name of this pod fits the 64-character common name limit", field)
+		}
+		return fmt.Sprintf("replace the value of %s with %s, or remove %s", field, joinShown(list), field)
+	case fieldURIs:
+		return fmt.Sprintf("replace the value of %s with %s", field, joinShown(list))
+	case fieldCSRDNS:
+		if len(list) == 0 {
+			return r.noValidDNSHint(field, uris)
+		}
+		return fmt.Sprintf("set the san annotation to %s; it takes precedence over %s", joinShown(list), field)
+	default:
+		if len(list) == 0 {
+			return r.noValidDNSHint(field, uris)
+		}
+		return fmt.Sprintf("replace the value of %s with %s", field, joinShown(list))
+	}
+}
+
+// noValidDNSHint is the hint when no DNS name of the pod passes the DNS syntax
+// check. With a pod-name label over 63 characters, the signer omits the
+// default DNS SANs, so removing the field and requesting a URI SAN works. When
+// each label fits but a name is longer than 253 characters, the default DNS
+// SANs are selected without the field and fail the same check, so only a
+// shorter pod name works.
+func (r *annotationResolver) noValidDNSHint(field, uris string) string {
+	if _, skipped := defaultPodDNSNames(r.pcr.Spec.PodName, r.pcr.Namespace, r.opts.ClusterFQDN); skipped {
+		return fmt.Sprintf("remove %s; no DNS name of this pod passes the DNS syntax check, so request %s in the uris annotation", field, uris)
+	}
+	return fmt.Sprintf("no DNS name of this pod passes the DNS syntax check, and without %s the default DNS SANs "+
+		"(longer than 253 characters) fail it too; use a pod name whose DNS names fit 253 characters", field)
+}
+
+// noSANHint is the hint for a request without a DNS or URI SAN under
+// RequireNamespacedIdentities. No DNS SAN is selected only when the default
+// DNS SANs were omitted for a pod-name label over 63 characters, so no DNS
+// name of the pod is valid and only a URI SAN can help.
+func (r *annotationResolver) noSANHint() string {
+	return "the pod name has a label over 63 characters, so set the uris annotation to " +
+		joinShown(r.namespacedSuggestions(fieldURIs)[:1])
+}
+
+// eventNoteMaxBytes is the Kubernetes limit for the note of an events.k8s.io/v1
+// Event. A notice message becomes such a note.
+const eventNoteMaxBytes = 1024
+
+// shortNoticeMaxNames bounds how many names the deprecation notice lists.
+const shortNoticeMaxNames = 5
+
+// shortIdentityNotice returns a deprecation notice when the certificate holds a
+// short name that RequireNamespacedIdentities denies: a DNS SAN, or a common
+// name that the requester asked for. That includes an explicit cn equal to a
+// dotted default common name. The default common name itself does not count,
+// because every default certificate has it and the requester cannot act on a
+// notice about it. With AllowUnverifiedIdentities there is no verified set and
+// no notice; the controller logs a startup warning instead.
+func (r *annotationResolver) shortIdentityNotice(config *Config) (Notice, bool) {
+	if r.verified == nil || r.opts.RequireNamespacedIdentities {
+		return Notice{}, false
+	}
+	var dnsFound []string
+	seen := make(map[string]struct{})
+	for _, name := range config.DNSNames {
+		if _, ok := r.short[name]; !ok {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		dnsFound = append(dnsFound, name)
+	}
+	_, cnShort := r.short[config.CommonName]
+	cnFound := r.sources.CommonName != SourceDefault && cnShort
+	if len(dnsFound) == 0 && !cnFound {
+		return Notice{}, false
+	}
+	var parts, hints []string
+	if len(dnsFound) > 0 {
+		field := dnsField(r.sources.DNSNames)
+		listed, more := dnsFound, ""
+		if len(listed) > shortNoticeMaxNames {
+			more = fmt.Sprintf(" and %d more", len(listed)-shortNoticeMaxNames)
+			listed = listed[:shortNoticeMaxNames]
+		}
+		parts = append(parts, fmt.Sprintf("DNS SANs %q%s from %s", listed, more, field))
+		hints = append(hints, r.namespacedHint(field))
+	}
+	if cnFound {
+		parts = append(parts, fmt.Sprintf("common name %q from %s", config.CommonName, fieldCN))
+		hints = append(hints, r.namespacedHint(fieldCN))
+	}
+	message := fmt.Sprintf("the certificate holds short names (%s); "+
+		"--require-namespaced-identities denies them, and 4.0.0 turns that flag on by default; %s",
+		strings.Join(parts, "; "), strings.Join(hints, "; "))
+	return Notice{Reason: outcome.ShortIdentityDeprecated, Message: truncateBytes(message, eventNoteMaxBytes)}, true
+}
+
+// truncateBytes cuts s to at most limit bytes, ending with "..." when it cuts.
+// The names in a notice are ASCII DNS names, so a byte cut does not split a
+// character.
+func truncateBytes(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	return s[:limit-3] + "..."
+}
+
 // errUnverifiedIPSAN states the one IP SAN policy: an IP has no verified
 // derivation from the request fields, so whichever source asks for one is
-// denied unless unverified identities are allowed.
-var errUnverifiedIPSAN = errors.New("IP SANs are not derived from a verified pod identity and are denied; start the controller with --allow-unverified-identities to allow them")
+// denied unless unverified identities are allowed. errNamespacedIPSAN is the
+// same denial with RequireNamespacedIdentities, which cannot be combined with
+// AllowUnverifiedIdentities.
+var (
+	errUnverifiedIPSAN = errors.New("IP SANs are not derived from a verified pod identity and are denied; start the controller with --allow-unverified-identities to allow them")
+	errNamespacedIPSAN = errors.New("IP SANs are not derived from a verified pod identity and are denied; --require-namespaced-identities allows no IP SAN")
+)
+
+// ipSANDenial returns the IP SAN denial for the configured flags.
+func (r *annotationResolver) ipSANDenial() error {
+	if r.opts.RequireNamespacedIdentities {
+		return errNamespacedIPSAN
+	}
+	return errUnverifiedIPSAN
+}
 
 // ipAddresses applies the ip-san-annotation > CSR-requested > none precedence
 // for IP SANs, then the one IP SAN policy, errUnverifiedIPSAN.
@@ -261,7 +509,7 @@ func (r *annotationResolver) ipAddresses() ([]net.IP, error) {
 	case fromAnnotation:
 		r.sources.IPAddresses = source
 		if !r.opts.AllowUnverifiedIdentities {
-			return nil, r.annotationError(AnnotationSuffixIPSAN, errUnverifiedIPSAN)
+			return nil, r.annotationError(AnnotationSuffixIPSAN, r.ipSANDenial())
 		}
 		ips, err := parseIPs(ipSAN)
 		if err != nil {
@@ -271,7 +519,7 @@ func (r *annotationResolver) ipAddresses() ([]net.IP, error) {
 	case r.opts.HonorCSRSANs && len(r.csr.IPAddresses) > 0:
 		r.sources.IPAddresses = SourceCSR
 		if !r.opts.AllowUnverifiedIdentities {
-			return nil, fmt.Errorf("CSR IP addresses: %w", errUnverifiedIPSAN)
+			return nil, fmt.Errorf("CSR IP addresses: %w", r.ipSANDenial())
 		}
 		return r.csr.IPAddresses, nil
 	default:
@@ -319,7 +567,7 @@ func (r *annotationResolver) uris() ([]*url.URL, error) {
 	for _, uri := range parsed {
 		literals = append(literals, uri.String())
 	}
-	if err := validateVerifiedIdentities("URI", literals, r.verified); err != nil {
+	if err := r.checkIdentities("URI", fieldURIs, literals); err != nil {
 		return nil, r.annotationError(AnnotationSuffixURIs, err)
 	}
 	return parsed, nil

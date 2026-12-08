@@ -14,8 +14,8 @@ import (
 // request: the subject public key, and any requested subject alternative
 // names.
 //
-// Today kubelet generates completely empty CSRs, so the SAN slices are always
-// empty - the KEP plans for pod authors to request DNS and IP SANs which
+// Today kubelet sends a CSR with the public key and a signature but no SANs,
+// so the SAN slices are always empty - the KEP plans for pod authors to request DNS and IP SANs which
 // kubelet will embed in the CSR, and carrying them now keeps the signer ready
 // for that.
 type CSR struct {

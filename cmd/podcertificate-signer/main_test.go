@@ -13,9 +13,11 @@ import (
 	"testing"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	corev1 "k8s.io/api/core/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	"github.com/rafpe/kubernetes-podcertificate-signer/internal/audit"
 	"github.com/rafpe/kubernetes-podcertificate-signer/internal/podcertificate"
@@ -48,6 +50,34 @@ func TestValidateFlagsRejectsInvalidClusterFQDN(t *testing.T) {
 				t.Errorf("validateFlags(clusterFQDN=%q) error = %q, want offending value", clusterFQDN, err)
 			}
 		})
+	}
+}
+
+// A cluster FQDN that ends in "pod" or "svc" lets a short form equal a full
+// DNS name of another namespace. With --require-namespaced-identities the
+// controller must not start with it. Without the flag, a start that works
+// today must keep working; the controller only logs a warning.
+func TestValidateFlagsClusterFQDNOverlap(t *testing.T) {
+	for _, clusterFQDN := range []string{"example.svc", "cluster.pod", "svc"} {
+		t.Run(clusterFQDN, func(t *testing.T) {
+			strict := &flags{signerName: "example.org/signer", certOpts: podcertificate.Options{
+				ClusterFQDN: clusterFQDN, RequireNamespacedIdentities: true}}
+			err := validateFlags(strict)
+			if err == nil || !strings.Contains(err.Error(), "--require-namespaced-identities") {
+				t.Errorf("validateFlags(strict, %q) error = %v, want a refusal that names the flag", clusterFQDN, err)
+			}
+			lenient := &flags{signerName: "example.org/signer", certOpts: podcertificate.Options{ClusterFQDN: clusterFQDN}}
+			if err := validateFlags(lenient); err != nil {
+				t.Errorf("validateFlags(lenient, %q) error = %v, want nil", clusterFQDN, err)
+			}
+		})
+	}
+	for _, clusterFQDN := range []string{"cluster.local", "svc.example", "pods.example"} {
+		strict := &flags{signerName: "example.org/signer", certOpts: podcertificate.Options{
+			ClusterFQDN: clusterFQDN, RequireNamespacedIdentities: true}}
+		if err := validateFlags(strict); err != nil {
+			t.Errorf("validateFlags(strict, %q) error = %v, want nil", clusterFQDN, err)
+		}
 	}
 }
 
@@ -190,6 +220,7 @@ func TestChartSecurityDefaultsMatchBinary(t *testing.T) {
 			EnableAnnotationInterpolation *bool `json:"enable_annotation_interpolation"`
 			AllowUnverifiedIdentities     *bool `json:"allow_unverified_identities"`
 			AllowPodAnnotations           *bool `json:"allow_pod_annotations"`
+			RequireNamespacedIdentities   *bool `json:"require_namespaced_identities"`
 		} `json:"signer"`
 		Metrics struct {
 			Insecure *bool `json:"insecure"`
@@ -213,6 +244,15 @@ func TestChartSecurityDefaultsMatchBinary(t *testing.T) {
 		// metrics.insecure is the inverse of --metrics-secure.
 		{"metrics.insecure", values.Metrics.Insecure, !defaultMetricsSecure},
 		{"audit.enabled", values.Audit.Enabled, defaultAuditEnabled},
+	}
+	// signer.require_namespaced_identities is deliberately not set in values.yaml
+	// (an explicit null must reach the template); the chart treats the missing
+	// key as false, the binary default.
+	if values.Signer.RequireNamespacedIdentities != nil {
+		t.Errorf("%s sets signer.require_namespaced_identities; keep it as a comment", path)
+	}
+	if defaultRequireNamespacedIdentities {
+		t.Error("defaultRequireNamespacedIdentities is true, but the chart treats a missing key as false")
 	}
 	for _, tc := range cases {
 		if tc.got == nil {
@@ -246,6 +286,8 @@ func TestRegisterFlagsDefaults(t *testing.T) {
 		{"allow-pod-annotations", f.certOpts.AllowPodAnnotations, defaultAllowPodAnnotations},
 		// Kubelet CSR SANs are opt-in.
 		{"honor-csr-sans", f.certOpts.HonorCSRSANs, false},
+		// Opt-in until 4.0.0 (ADR-0008).
+		{"require-namespaced-identities", f.certOpts.RequireNamespacedIdentities, defaultRequireNamespacedIdentities},
 		{"audit-enabled", f.auditEnabled, defaultAuditEnabled},
 		// Raw supplied values are opt-in: by default a record names the keys only.
 		{"audit-record-supplied-values", f.audit.RecordSuppliedValues, false},
@@ -404,5 +446,109 @@ func TestNewAuditRecorderEnabled(t *testing.T) {
 	recorder.Record(context.Background(), audit.Record{Event: audit.EventPublished})
 	if out.String() != written {
 		t.Errorf("a record after close wrote %q, want nothing", strings.TrimPrefix(out.String(), written))
+	}
+}
+
+// captureSetupLog replaces setupLog for the test and returns the lines it
+// writes.
+func captureSetupLog(t *testing.T) *[]string {
+	t.Helper()
+	var lines []string
+	saved := setupLog
+	setupLog = funcr.New(func(prefix, args string) { lines = append(lines, prefix+" "+args) }, funcr.Options{})
+	t.Cleanup(func() { setupLog = saved })
+	return &lines
+}
+
+// The controller does not start with both identity flags on, and the error
+// names both flags.
+func TestValidateFlagsRejectsUnverifiedWithNamespaced(t *testing.T) {
+	f := &flags{signerName: "example.org/signer", certOpts: podcertificate.Options{
+		ClusterFQDN: podcertificate.DefaultClusterFQDN, AllowUnverifiedIdentities: true, RequireNamespacedIdentities: true}}
+	err := validateFlags(f)
+	if err == nil {
+		t.Fatal("validateFlags() error = nil, want a refusal")
+	}
+	for _, want := range []string{"--require-namespaced-identities", "--allow-unverified-identities", "cannot both be on"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("validateFlags() error = %q, want it to contain %q", err, want)
+		}
+	}
+}
+
+// The startup warnings: a cluster FQDN that ends in "pod" or "svc" without the
+// flag, and the 4.0.0 conflict for an installation with the escape hatch on.
+func TestValidateFlagsStartupWarnings(t *testing.T) {
+	cases := []struct {
+		name string
+		opts podcertificate.Options
+		want []string
+	}{
+		{"default", podcertificate.Options{ClusterFQDN: "cluster.local"}, nil},
+		{"overlapping FQDN", podcertificate.Options{ClusterFQDN: "example.svc"}, []string{`ends in a \"pod\" or \"svc\" label`}},
+		{"escape hatch", podcertificate.Options{ClusterFQDN: "cluster.local", AllowUnverifiedIdentities: true},
+			[]string{"set --require-namespaced-identities=false explicitly"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := captureSetupLog(t)
+			if err := validateFlags(&flags{signerName: "example.org/signer", certOpts: tc.opts}); err != nil {
+				t.Fatalf("validateFlags() error = %v, want nil", err)
+			}
+			if len(*lines) != len(tc.want) {
+				t.Fatalf("setup log = %q, want %d warning line(s)", *lines, len(tc.want))
+			}
+			for i, want := range tc.want {
+				if !strings.Contains((*lines)[i], want) {
+					t.Errorf("setup log line %q, want it to contain %q", (*lines)[i], want)
+				}
+			}
+		})
+	}
+}
+
+// The start warnings go through the logger that --zap-log-level configures,
+// parsed by the controller-runtime flag binding as main parses it. They are
+// visible at debug, info and error, hidden at panic, and "warn" is not an
+// accepted value.
+func TestStartWarningsThroughTheLogLevelFlag(t *testing.T) {
+	cases := []struct {
+		level   string
+		visible bool
+	}{
+		{"debug", true},
+		{"info", true},
+		{"error", true},
+		{"panic", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.level, func(t *testing.T) {
+			fs := flag.NewFlagSet("test", flag.ContinueOnError)
+			opts := zap.Options{}
+			opts.BindFlags(fs)
+			if err := fs.Parse([]string{"--zap-log-level=" + tc.level}); err != nil {
+				t.Fatalf("parse --zap-log-level=%s: %v", tc.level, err)
+			}
+			var buf bytes.Buffer
+			saved := setupLog
+			setupLog = zap.New(zap.UseFlagOptions(&opts), zap.WriteTo(&buf))
+			t.Cleanup(func() { setupLog = saved })
+
+			if err := validateFlags(&flags{signerName: "example.org/signer",
+				certOpts: podcertificate.Options{ClusterFQDN: "example.svc"}}); err != nil {
+				t.Fatalf("validateFlags: %v", err)
+			}
+			if got := strings.Contains(buf.String(), "warning: the cluster FQDN ends"); got != tc.visible {
+				t.Errorf("start warning visible = %v at --zap-log-level=%s, want %v; log = %q", got, tc.level, tc.visible, buf.String())
+			}
+		})
+	}
+
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	opts := zap.Options{}
+	opts.BindFlags(fs)
+	if err := fs.Parse([]string{"--zap-log-level=warn"}); err == nil {
+		t.Error("--zap-log-level=warn parsed, want an error: it is not an accepted level")
 	}
 }

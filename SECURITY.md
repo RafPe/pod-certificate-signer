@@ -126,48 +126,34 @@ controls this fallback. It is on by default and 4.0.0 removes it. The signer
 denies a request with an unrecognized signer-prefixed key or a malformed value.
 It does not use defaults for it.
 
-**By default, a pod author cannot forge an identity through annotations.**
-Each `cn`, `san` and `uris` value, literal or `${...}`-interpolated, must be an
-exact string member of the verified identity set
-([#26](https://github.com/RafPe/pod-certificate-signer/issues/26),
+By default, the signer compares each requested `cn`, `san` and `uris` value with
+a verified identity set that it builds from the request's verified fields and
+the cluster FQDN ([#26](https://github.com/RafPe/pod-certificate-signer/issues/26),
 [#38](https://github.com/RafPe/pod-certificate-signer/issues/38),
-[#48](https://github.com/RafPe/pod-certificate-signer/issues/48)). The signer
-derives this set from the request's verified fields only. The set contains:
-
-- the pod's own name
-- the pod's canonical Kubernetes DNS forms
-- the pod's SPIFFE ID
-- the service account's short DNS form and SPIFFE ID
-
-The set contains nothing else.
-[ADR-0001](docs/adr/0001-verified-identity-allowlist-boundary.md) records this
-boundary. The signer **denies** a pod author who requests
-`kubernetes.default.svc`, or the service name of another team. No verified
-field gives an `ip-san` value, so the signer denies all `ip-san` values.
-
-The check is exact string equality. Thus a near-miss value such as
-`${pod.name}.attacker.com` does not match.
+[#48](https://github.com/RafPe/pod-certificate-signer/issues/48)). The table in
+"Identity constraints" of
+[docs/configuration.md](docs/configuration.md#what-the-signer-compares) states
+what the signer compares for each field, input path and flag, its exceptions,
+its limits, and the containment steps for certificates that are already signed.
+[ADR-0001](docs/adr/0001-verified-identity-allowlist-boundary.md) and
+[ADR-0008](docs/adr/0008-single-label-short-identity-forms.md) record the
+decisions.
 
 Residual exposure, and how to limit it:
 
-- **`--allow-unverified-identities` (default off) removes all of the checks
-  above.** It is the one setting that lets a pod get a certificate for any
-  identity. If you set it, a multi-tenant cluster **must** also have a
-  `ValidatingAdmissionPolicy` that restricts the `userAnnotations` values that
-  workloads can request. This policy is a requirement, not an extra. The chart
-  can install one. See `admissionPolicies.dnsSANValidation` in
-  [docs/configuration.md](docs/configuration.md#preventive-dns-san-admission-policy).
+- **`--allow-unverified-identities` (default off) turns off the verified
+  identity set.** If you set it, a multi-tenant cluster **must** also have an
+  authorization policy for the input paths that are on. The chart DNS SAN
+  policy checks syntax and is not such a policy. See the escape hatch in
+  [docs/configuration.md](docs/configuration.md#identity-constraints).
 - **`${...}` interpolation** resolves only from request fields that
   kube-apiserver verifies (`pod.name`, `pod.namespace`, `pod.uid`,
   `pod.serviceAccountName`, `node.name`). It also resolves the
   `cluster.fqdn` value that the operator sets.
   - Interpolation is the intended way to express a per-pod identity. Without it,
     a value on a pod template is the same for every replica.
-  - The signer resolves `node.name` and `pod.uid`, but they are not in the
-    verified identity set.
-  - An interpolated value gets the same identity check as a literal value.
-    Thus it reaches only identities that the pod already owns. It names an
-    identity. It does not authorize one.
+  - An interpolated value gets the same comparison as a literal value. It names
+    an identity. It does not authorize one.
   - For this reason interpolation is **on by default**
     (`--enable-annotation-interpolation`). Set the flag to `false` to deny all
     values that contain `${`.
@@ -187,13 +173,12 @@ Residual exposure, and how to limit it:
 
 `--honor-csr-sans` (default **off**) prepares for a future Kubernetes feature.
 With it, pod authors can request SANs in the PKCS#10 CSR that kubelet makes.
-Today kubelet makes empty CSRs, so this path has no effect. Since
-[#80](https://github.com/RafPe/pod-certificate-signer/pull/80), CSR SANs get
-the **same** identity checks as annotation values. CSR DNS names must be in the
-verified identity set, and the signer denies all CSR IP SANs. Both checks apply
-unless `--allow-unverified-identities` is set. Kube-apiserver verifies the CSR
-signature during admission. The signer only reads the public key and any
-requested SANs from the CSR.
+Today kubelet sends a CSR that carries the public key and a signature, and no
+SANs, so this path has no effect. Since
+[#80](https://github.com/RafPe/pod-certificate-signer/pull/80), CSR DNS names
+and IP addresses get the comparison that
+[docs/configuration.md](docs/configuration.md#what-the-signer-compares)
+describes. Kube-apiserver verifies the CSR signature during admission.
 
 ### ClusterTrustBundle
 

@@ -101,9 +101,10 @@ The signing CA is in `signer.ca`, with an explicit `source`:
 | `signer.ca.file.certPath` / `.keyPath` | CA paths when `source=file`. You mount the files yourself. | `/app/signer/ca/tls.crt` / `/app/signer/ca/tls.key` |
 | `signer.max_previous_ca_certs` | Number of previous CAs that the ClusterTrustBundle keeps across rotation. | `2` |
 | `signer.require_ca_history` | Refuse to start when the ClusterTrustBundle of the signer does not exist. When `false`, the controller starts with an empty previous-CA history. Disabled by default, because a first install has no bundle. Enable it after the first install. Then a deleted bundle cannot silently reset the retained history. | `false` |
-| `signer.enable_annotation_interpolation` | Allow `${...}` placeholders in configuration values, mostly in `cn`/`san`/`uris`. They resolve only from apiserver-verified request fields and `cluster_fqdn`. The signer compares resolved values to the verified identity of the pod by exact string equality, as it does for literal values. Thus interpolation gives no identity that the pod does not already own. The security gate is `signer.allow_unverified_identities`, not this flag. Set to `false` to deny all values that contain `${...}`. | `true` |
-| `signer.honor_csr_sans` | Use SANs from the kubelet PKCS#10 CSR. This is for forward compatibility: at this time, kubelet sends empty CSRs. | `false` |
-| **`signer.allow_unverified_identities`** | **Security escape hatch.** When `false`, annotation `cn`/`san`/`ip-san`/`uris` values must resolve to the verified identity of the pod, and the signer denies IP SANs. See [Identity constraints](#identity-constraints-security). | `false` |
+| `signer.enable_annotation_interpolation` | Allow `${...}` placeholders in configuration values, mostly in `cn`/`san`/`uris`. The signer compares a resolved value as it compares a literal value; see [Identity constraints](../../docs/configuration.md#what-the-signer-compares). The security gate is `signer.allow_unverified_identities`, not this flag. Set to `false` to deny all values that contain `${...}`. | `true` |
+| `signer.honor_csr_sans` | Use SANs from the kubelet PKCS#10 CSR. This is for forward compatibility: at this time, kubelet sends a CSR with the public key and a signature, and no SANs. | `false` |
+| **`signer.allow_unverified_identities`** | **Security escape hatch.** Turns off the verified identity set; see [Identity constraints](../../docs/configuration.md#what-the-signer-compares). Needs an authorization policy. The chart does not render when it and `signer.require_namespaced_identities` are both true. | `false` |
+| **`signer.require_namespaced_identities`** | **Security flag.** Removes the short forms and the default common name; see [Identity constraints](../../docs/configuration.md#what-the-signer-compares). Needs the 3.2.1 image: update or clear an `image.tag` pin first. Rendered as `--require-namespaced-identities=true` when true, and not rendered otherwise. Not set in `values.yaml`: a missing key means false, and any value other than a boolean spelling, null included, fails the render. Version 4.0.0 turns it on by default. | not set (false) |
 | `signer.allow_pod_annotations` | Deprecated fallback to the annotations of the pod, for items that the `userAnnotations` of the request do not contain. Version 4.0.0 removes it. Set to `false` when all workloads use `userAnnotations`. Then pod annotations have no effect on issuance. | `true` |
 | `audit.enabled` | Write the issuance audit record: a JSON line on stdout for each signing attempt and each terminal outcome. The record is best-effort. The signer reports a dropped record on the operational log, which stays on stderr. See [docs/auditing.md](../../docs/auditing.md). | `true` |
 | `audit.pod_labels` | Pod label keys to copy into each record. Each entry is an exact key or a prefix that ends in `*`. An entry must not contain spaces. A bare `*` copies all labels. The number of different exact keys must not be greater than `audit.max_copied_keys`, or the signer does not start. | `[]` |
@@ -136,24 +137,22 @@ The signing CA is in `signer.ca`, with an explicit `source`:
 
 ## Identity constraints (security)
 
-By default (`signer.allow_unverified_identities: false`), the controller issues
-certificates **only for the verified identity of the requesting pod**. The
-signer accepts annotation `cn`/`san`/`uris` values only when they resolve to an
-identity from the apiserver-verified request fields. These identities are the
-pod name, `<pod>.<ns>`, the canonical `*.pod`/`*.svc` DNS forms, the SPIFFE ID,
-and the service account. The signer **denies** all other values. It denies
-`ip-san` values, because they have no verified derivation. The default extended
-key usage is only `serverAuth`.
+By default (`signer.allow_unverified_identities: false`), the signer compares
+requested identities with a verified identity set that it builds from the
+apiserver-verified request fields and `cluster_fqdn`.
+[Identity constraints](../../docs/configuration.md#what-the-signer-compares) states what it compares for each field, input path and value of
+`signer.require_namespaced_identities`, the exceptions, the limits, and the
+containment steps for certificates that are already signed.
 
-Set `signer.allow_unverified_identities: true` **only** when you trust pod
-authors to request any identity. Use it together with a
-`ValidatingAdmissionPolicy` that limits which `userAnnotations` workloads can
-set. The chart renders the value as `--allow-unverified-identities=<value>` on
-the controller.
+`signer.allow_unverified_identities: true` turns off the set. Use it together
+with an authorization policy for the input paths that are on. The chart DNS SAN
+policy (`admissionPolicies.dnsSANValidation`) checks syntax and is not such a
+policy. The chart renders the value as `--allow-unverified-identities=<value>`
+on the controller.
 
 > [!WARNING]
-> **Breaking change.** By default, the signer no longer grants literal identity
-> values or `clientAuth` in the default EKU. To keep the old behavior, set
+> **Breaking change (2.0.0).** By default, the signer compares literal identity
+> values with the verified identity set, and the default EKU has no `clientAuth`. To keep the old behavior, set
 > `signer.allow_unverified_identities: true` and add the `eku: server,client`
 > annotation. The better migration is to use `${...}` interpolation. See the
 > [identity constraints documentation](../../docs/configuration.md#identity-constraints).

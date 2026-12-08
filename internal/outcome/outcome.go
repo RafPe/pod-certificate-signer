@@ -50,6 +50,10 @@ const (
 	// be applied (e.g. the pod DNS SANs for an over-long pod name) is surfaced
 	// so the operator can see why.
 	DefaultSANSkipped NonTerminalReason = "DefaultSANSkipped"
+	// ShortIdentityDeprecated: the certificate issued, but it holds a short
+	// name that --require-namespaced-identities denies. 4.0.0 turns that flag
+	// on by default, so the operator and the workload owner must see it now.
+	ShortIdentityDeprecated NonTerminalReason = "ShortIdentityDeprecated"
 )
 
 // Kind is what happened to a request that reached a terminal condition. It

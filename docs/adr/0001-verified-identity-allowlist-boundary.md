@@ -245,3 +245,14 @@ unchanged.
   `internal/podcertificate/identity.go`, not in `podcertificate.go`. The line
   ranges in the Context and Decision sections refer to `podcertificate.go` at
   the time of the decision.
+
+### Status update (2026-12-08)
+
+[ADR-0008](0008-single-label-short-identity-forms.md) (accepted) narrows the
+allowlist. 3.2.1 removes the bare pod name and `<pod>.<ns>` derivations for a
+pod name with a dot, and the `<sa>.<ns>` derivation for a service-account name
+with a dot. 3.2.1 adds `--require-namespaced-identities`, which removes the
+short forms, including `<sa>.<ns>` and so the search-path caveat above, and
+4.0.0 turns it on. "Identity constraints" in
+[docs/configuration.md](../configuration.md#what-the-signer-compares) states the
+resulting comparison.

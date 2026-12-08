@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	certificatesv1 "k8s.io/api/certificates/v1"
@@ -38,7 +39,30 @@ const exampleWorkloadPod = "workload-pod.yaml"
 // that default, and that test says nothing about the example. Neither is
 // meaningful alone - do not remove or simplify one without the other.
 func TestWorkloadPodExampleIssuesUnderIdentityConstraints(t *testing.T) {
-	path := filepath.Join("..", "..", "examples", exampleWorkloadPod)
+	checkExampleIssues(t, exampleWorkloadPod, podcertificate.Options{EnableInterpolation: true})
+}
+
+// exampleNamespacedWorkloadPod is the example for a signer that runs with
+// --require-namespaced-identities (ADR-0008).
+const exampleNamespacedWorkloadPod = "workload-pod-namespaced.yaml"
+
+// TestNamespacedWorkloadPodExampleIssues keeps the second example inside the
+// namespace-bound identity set, and inside the default set, so it works before
+// and after 4.0.0 turns the flag on.
+func TestNamespacedWorkloadPodExampleIssues(t *testing.T) {
+	for _, strict := range []bool{true, false} {
+		checkExampleIssues(t, exampleNamespacedWorkloadPod, podcertificate.Options{
+			EnableInterpolation:         true,
+			RequireNamespacedIdentities: strict,
+		})
+	}
+}
+
+// checkExampleIssues builds the certificate configuration of each podCertificate
+// source of the example file with opts, and fails when the signer would deny it.
+func checkExampleIssues(t *testing.T, file string, opts podcertificate.Options) {
+	t.Helper()
+	path := filepath.Join("..", "..", "examples", file)
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("os.ReadFile(%q) = %v, want the workload example to exist", path, err)
@@ -100,8 +124,7 @@ func TestWorkloadPodExampleIssuesUnderIdentityConstraints(t *testing.T) {
 				PublicKey:          ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)).Public(),
 				PublicKeyAlgorithm: x509.Ed25519,
 			}
-			config, err := podcertificate.NewConfig(context.Background(), pcr, workload, csr,
-				podcertificate.Options{EnableInterpolation: true})
+			config, err := podcertificate.NewConfig(context.Background(), pcr, workload, csr, opts)
 			if err != nil {
 				t.Fatalf("%s requests an identity the signer does not grant: %v\n"+
 					"every live value must resolve to a verified pod identity; move anything needing "+
@@ -171,4 +194,47 @@ func podCertificateRequests(t *testing.T, path string, pod *unstructured.Unstruc
 		}
 	}
 	return requests
+}
+
+// The cn of the namespaced example is the FQDN form, which RFC 5280 limits to
+// 64 characters. In a namespace whose name makes it longer, the signer denies
+// the request with the common name limit, not with an unclear error.
+func TestNamespacedWorkloadPodExampleCommonNameLimit(t *testing.T) {
+	path := filepath.Join("..", "..", "examples", exampleNamespacedWorkloadPod)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) = %v", path, err)
+	}
+	var pod *unstructured.Unstructured
+	for _, doc := range decodeDocuments(t, path, data) {
+		if doc.GetKind() == "Pod" {
+			pod = doc
+		}
+	}
+	if pod == nil {
+		t.Fatalf("%s contains no Pod document", path)
+	}
+	// "pcs-example-namespaced-workload" + "." + 21 characters + ".svc.cluster.local" is 71 characters.
+	const namespace = "team-payments-staging"
+	for _, request := range podCertificateRequests(t, path, pod) {
+		pcr := &certificatesv1.PodCertificateRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "pcr", Namespace: namespace},
+			Spec: certificatesv1.PodCertificateRequestSpec{
+				SignerName:                request.signerName,
+				PodName:                   pod.GetName(),
+				ServiceAccountName:        "default",
+				UnverifiedUserAnnotations: request.userAnnotations,
+			},
+		}
+		workload := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: pod.GetName(), Namespace: namespace}}
+		csr := &podcertificate.CSR{
+			PublicKey:          ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)).Public(),
+			PublicKeyAlgorithm: x509.Ed25519,
+		}
+		_, err := podcertificate.NewConfig(context.Background(), pcr, workload, csr,
+			podcertificate.Options{EnableInterpolation: true, RequireNamespacedIdentities: true})
+		if err == nil || !strings.Contains(err.Error(), "exceeds the 64 character limit") {
+			t.Errorf("NewConfig in namespace %q = %v, want the 64-character common name denial", namespace, err)
+		}
+	}
 }

@@ -116,36 +116,44 @@ signer:
   # a pod template is the same for every replica, so placeholders are the only
   # way to set an identity for each pod.
   #
-  # Placeholders resolve only from apiserver-verified request fields and the
-  # cluster_fqdn value above. Each resolved value must pass the identity
-  # constraints below by exact string equality, as a literal value must. Thus
-  # interpolation gives no identity that the pod does not already own. It
-  # changes how you write an identity, not which identities you can get. The
-  # security gate is allow_unverified_identities, not this flag. See the
-  # "Interpolating pod identity into values" section of docs/configuration.md
-  # and docs/adr/0002-annotation-interpolation-on-by-default.md.
+  # The signer compares a resolved value as it compares a literal value. The
+  # security gate is allow_unverified_identities, not this flag. See
+  # "Identity constraints" in docs/configuration.md and
+  # docs/adr/0002-annotation-interpolation-on-by-default.md.
   #
   # Set to false to deny all values that contain ${...}. Keep this value equal
   # to defaultEnableAnnotationInterpolation in cmd/podcertificate-signer/main.go.
   enable_annotation_interpolation: true
 
   # Feature flag: use the DNS and IP SANs in the kubelet-generated PKCS#10 CSR
-  # when no SAN annotation overrides them. At this time, kubelet generates
-  # empty CSRs. KEP-4317 describes SANs that a pod author requests through the
-  # CSR. This flag prepares for that support.
+  # when no SAN annotation overrides them. At this time, kubelet sends a CSR
+  # with the public key and a signature, and no SANs. KEP-4317 describes SANs
+  # that a pod author requests through the CSR. This flag prepares for that
+  # support.
   # https://github.com/kubernetes/enhancements/tree/master/keps/sig-auth/4317-pod-certificates
   honor_csr_sans: false
 
-  # Security flag. When false (the default), annotation cn/san/ip-san/uris
-  # values must resolve to the apiserver-verified identity of the requesting
-  # pod: its name, its canonical DNS and SPIFFE forms, and its service account.
-  # The signer denies all other values. Thus a pod cannot get a certificate for
-  # an identity that it does not own. IP SANs have no verified derivation, so
-  # the signer always denies them while this value is false. Set it to true ONLY
-  # when you trust pod authors to request any identity. See the chart README
-  # "Identity constraints" section. This value sets the
+  # Security escape hatch. When true, the signer does not compare requested
+  # identities with the verified identity set. Use it only together with an
+  # authorization policy; the chart DNS SAN policy checks syntax. The chart does
+  # not render when this value and require_namespaced_identities are both true.
+  # See "Identity constraints" in docs/configuration.md. This value sets the
   # --allow-unverified-identities controller flag.
   allow_unverified_identities: false
+
+  # Security flag. When true, the signer removes the short forms from the
+  # verified identity set and signs no default common name. See "Identity
+  # constraints" in docs/configuration.md and
+  # docs/adr/0008-single-label-short-identity-forms.md. Needs the 3.2.1 image:
+  # update or clear an image.tag pin first. The chart renders
+  # --require-namespaced-identities=true when this value is true, and no
+  # argument otherwise. Off by default; 4.0.0 turns it on.
+  #
+  # The key is not set here on purpose: the chart treats a missing key as false.
+  # With a default here, Helm would drop an explicit null and render the flag
+  # off without an error. Set it to true or false; any other value, null
+  # included, fails the render.
+  # require_namespaced_identities: false
 
   # Deprecated fallback. The signer reads configuration items from the
   # annotations of the pod when spec.unverifiedUserAnnotations of the
