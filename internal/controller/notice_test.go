@@ -6,7 +6,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
+	"testing/synctest"
 
 	"github.com/go-logr/logr"
 	certificatesv1 "k8s.io/api/certificates/v1"
@@ -157,47 +157,48 @@ func TestShortIdentityNoticeNotSentWhenStatusWriteFails(t *testing.T) {
 }
 
 // The recorder sends events asynchronously. When the API rejects every event
-// write, the request is still issued, and Reconcile still succeeds.
+// write, the request is still issued, and Reconcile still succeeds. The test
+// runs in a synctest bubble, so synctest.Wait returns once the broadcaster
+// goroutines have sent the events and are blocked in their retry wait.
 func TestShortIdentityNoticeEventFailureDoesNotChangeIssuance(t *testing.T) {
-	pcr, pod := shortNameRequest(t)
-	scheme := newTestScheme(t)
-	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pcr, pod).
-		WithStatusSubresource(&certificatesv1.PodCertificateRequest{}).Build()
+	synctest.Test(t, func(t *testing.T) {
+		pcr, pod := shortNameRequest(t)
+		scheme := newTestScheme(t)
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pcr, pod).
+			WithStatusSubresource(&certificatesv1.PodCertificateRequest{}).Build()
 
-	var rejectedNotice atomic.Bool
-	clientset := kubefake.NewClientset()
-	clientset.PrependReactor("create", "events", func(action clienttesting.Action) (bool, runtime.Object, error) {
-		if create, ok := action.(clienttesting.CreateAction); ok {
-			if ev, ok := create.GetObject().(*eventsv1.Event); ok && ev.Reason == string(outcome.ShortIdentityDeprecated) {
-				rejectedNotice.Store(true)
+		var rejectedNotice atomic.Bool
+		clientset := kubefake.NewClientset()
+		clientset.PrependReactor("create", "events", func(action clienttesting.Action) (bool, runtime.Object, error) {
+			if create, ok := action.(clienttesting.CreateAction); ok {
+				if ev, ok := create.GetObject().(*eventsv1.Event); ok && ev.Reason == string(outcome.ShortIdentityDeprecated) {
+					rejectedNotice.Store(true)
+				}
 			}
+			return true, nil, errors.New("event write rejected")
+		})
+		broadcaster := events.NewBroadcaster(&events.EventSinkImpl{Interface: clientset.EventsV1()})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		if err := broadcaster.StartRecordingToSinkWithContext(ctx); err != nil {
+			t.Fatalf("StartRecordingToSinkWithContext: %v", err)
 		}
-		return true, nil, errors.New("event write rejected")
-	})
-	broadcaster := events.NewBroadcaster(&events.EventSinkImpl{Interface: clientset.EventsV1()})
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := broadcaster.StartRecordingToSinkWithContext(ctx); err != nil {
-		t.Fatalf("StartRecordingToSinkWithContext: %v", err)
-	}
-	defer broadcaster.Shutdown()
-	rec := broadcaster.NewRecorder(scheme, "test")
+		defer broadcaster.Shutdown()
+		rec := broadcaster.NewRecorder(scheme, "test")
 
-	if err := reconcileShortName(t, cl, pcr, rec); err != nil {
-		t.Fatalf("Reconcile() error = %v, want nil although event writes fail", err)
-	}
-	stored := &certificatesv1.PodCertificateRequest{}
-	if err := cl.Get(context.Background(), client.ObjectKeyFromObject(pcr), stored); err != nil {
-		t.Fatalf("get: %v", err)
-	}
-	if len(stored.Status.Conditions) != 1 || stored.Status.Conditions[0].Type != certificatesv1.PodCertificateRequestConditionTypeIssued {
-		t.Fatalf("conditions = %+v, want one Issued condition", stored.Status.Conditions)
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for !rejectedNotice.Load() && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
-	}
-	if !rejectedNotice.Load() {
-		t.Error("no write of the ShortIdentityDeprecated event was rejected, so the test did not exercise a failed notice write")
-	}
+		if err := reconcileShortName(t, cl, pcr, rec); err != nil {
+			t.Fatalf("Reconcile() error = %v, want nil although event writes fail", err)
+		}
+		stored := &certificatesv1.PodCertificateRequest{}
+		if err := cl.Get(t.Context(), client.ObjectKeyFromObject(pcr), stored); err != nil {
+			t.Fatalf("get: %v", err)
+		}
+		if len(stored.Status.Conditions) != 1 || stored.Status.Conditions[0].Type != certificatesv1.PodCertificateRequestConditionTypeIssued {
+			t.Fatalf("conditions = %+v, want one Issued condition", stored.Status.Conditions)
+		}
+		synctest.Wait()
+		if !rejectedNotice.Load() {
+			t.Error("no write of the ShortIdentityDeprecated event was rejected, so the test did not exercise a failed notice write")
+		}
+	})
 }
