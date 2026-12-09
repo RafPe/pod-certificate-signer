@@ -102,7 +102,9 @@ Use the `podCertificate` source to give a workload its own private key and certi
 
 ### Which side needs the trust bundle?
 
-Suppose a client calls an HTTPS server whose certificate comes from this signer. The server presents its certificate. The **client** needs to trust the signer’s CA and check the server’s DNS name.
+Suppose a client calls an HTTPS server whose certificate comes from this signer. The server presents its certificate. The **client** needs to trust the signer’s CA and check the server’s identity.
+
+Choose the identity that the client checks from what this signer compares before it signs, as [Configuration: identity constraints](./configuration.md#what-the-signer-compares) states. Do not check a short name such as `api`: with the default settings the signer can sign it for pods in more than one namespace. A check of the SPIFFE ID of the server's service account needs a `uris` annotation on the server, because a default certificate has no URI SAN, and a client that checks that URI, because a plain HTTPS client checks the host name.
 
 Mount the `clusterTrustBundle` source in the client if its TLS trust store needs those CA certificates. Configure the client to read `ca.crt` and reload it after rotation. If its trust store already tracks the CA, the extra mount is optional.
 

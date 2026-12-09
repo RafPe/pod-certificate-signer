@@ -14,10 +14,9 @@ import (
 var interpolationPattern = regexp.MustCompile(`\$\{([^}]*)\}`)
 
 // interpolationVars returns the placeholder variables available to ${...}
-// interpolation. All values come from fields of the PodCertificateRequest
-// spec that kubelet populates and the kube-apiserver verifies (or from the
-// controller's own configuration), never from user-controlled input - so a
-// requester can only interpolate its own verified identity.
+// interpolation: fields of the PodCertificateRequest that kubelet populates and
+// kube-apiserver verifies, and the cluster FQDN of the controller. The pod
+// author chooses the pod name and the service account.
 func interpolationVars(pcr *certificatesv1.PodCertificateRequest, clusterFQDN string) map[string]string {
 	return map[string]string{
 		"pod.name":               pcr.Spec.PodName,
@@ -98,13 +97,17 @@ func defaultPodDNSNames(podName, namespace, clusterFQDN string) (names []string,
 }
 
 // verifiedIdentities returns the set of identity strings (common names, DNS
-// names and URIs) the signer is willing to emit for a request, computed solely
-// from its apiserver-verified fields. Resolved annotation values are accepted
-// only if they are members of this set, so a pod can never obtain a certificate
-// for an identity it does not own. The check is exact string equality on the
-// resolved value, which closes literal-injection loopholes such as
-// "${pod.name}.attacker.com".
-func verifiedIdentities(pcr *certificatesv1.PodCertificateRequest, clusterFQDN string) map[string]struct{} {
+// names and URIs) that a request's values are compared with, derived from its
+// apiserver-verified fields and the cluster FQDN. docs/configuration.md
+// "Identity constraints" states the comparison, including the default common
+// name exception.
+//
+// With namespaced set (Options.RequireNamespacedIdentities), the set holds only
+// the DNS names under the cluster FQDN and the SPIFFE IDs. Each of them holds
+// the requester's namespace in a fixed position (ADR-0008). Without it, the set
+// also holds the short forms, which the signer issues to pods in many
+// namespaces. The set says what the signer issues, not who owns a name.
+func verifiedIdentities(pcr *certificatesv1.PodCertificateRequest, clusterFQDN string, namespaced bool) map[string]struct{} {
 	ns := pcr.Namespace
 	pod := pcr.Spec.PodName
 	sa := pcr.Spec.ServiceAccountName
@@ -118,47 +121,89 @@ func verifiedIdentities(pcr *certificatesv1.PodCertificateRequest, clusterFQDN s
 		}
 	}
 
-	// The pod's own identities: its bare name, the canonical Kubernetes DNS
-	// forms (these are exactly what the signer emits by default), and its
+	// The pod's own identities: the canonical Kubernetes DNS forms under the
+	// cluster FQDN (these are exactly what the signer emits by default) and its
 	// SPIFFE ID.
 	if pod != "" {
 		add(
-			pod,
-			pod+"."+ns,
-			pod+"."+ns+".pod",
-			pod+"."+ns+".svc",
 			pod+"."+ns+".pod."+clusterFQDN,
 			pod+"."+ns+".svc."+clusterFQDN,
 			"spiffe://"+clusterFQDN+"/ns/"+ns+"/pod/"+pod,
 		)
 	}
+	// The SPIFFE ID of the workload's service account - the pod runs as this
+	// service account, so it may identify by it.
+	if sa != "" {
+		add("spiffe://" + clusterFQDN + "/ns/" + ns + "/sa/" + sa)
+	}
+	if namespaced {
+		return allowed
+	}
 
-	// The workload's service-account identity - the pod runs as this service
-	// account, so it may identify by it (short DNS form and SPIFFE ID).
+	// The short forms: search-path spellings of the pod DNS names, the bare pod
+	// name (the default common name) and the service-account short DNS form.
 	//
+	// ADR-0008: the bare pod name, <pod>.<ns> and <sa>.<ns> are claimable only
+	// when the name has no dot. Pod and service-account names are DNS
+	// subdomains, so they can contain dots, and a dotted name in these forms
+	// can spell a DNS name of another namespace, such as
+	// <svc>.<other-ns>.svc.<fqdn> or kubernetes.default.svc.
+	if pod != "" {
+		if hasNoDot(pod) {
+			add(pod, pod+"."+ns)
+		}
+		add(pod+"."+ns+".pod", pod+"."+ns+".svc")
+	}
 	// Deliberately excluded:
 	//   - node.name (belongs to the kubelet, not the workload) and pod.uid (an
 	//     opaque, non-identifying token). Both remain available for ${...}
-	//     interpolation but are not claimable as a subject.
+	//     interpolation, and no derivation of the set uses them.
 	//   - the service-account Service/pod DNS forms <sa>.<ns>.svc[.<fqdn>] and
 	//     <sa>.<ns>.pod[.<fqdn>]. <name>.<ns>.svc.<fqdn> is the Kubernetes
 	//     *Service* record shape, and ServiceAccount and Service names are
 	//     independent within a namespace - granting the form would let a pod
 	//     running as ServiceAccount "kubernetes" in "default" present a valid
-	//     certificate for kubernetes.default.svc, the canonical example of what
-	//     this constraint exists to deny. The names also resolve to nothing in
-	//     Kubernetes DNS, so they buy no interoperability. The signer emits no
-	//     service-account-derived DNS name of its own; per-pod service-account
-	//     identity is carried by the SPIFFE ID below. See
+	//     certificate for kubernetes.default.svc. The names also resolve to
+	//     nothing in Kubernetes DNS. See
 	//     docs/adr/0001-verified-identity-allowlist-boundary.md.
-	if sa != "" {
-		add(
-			sa+"."+ns,
-			"spiffe://"+clusterFQDN+"/ns/"+ns+"/sa/"+sa,
-		)
+	if sa != "" && hasNoDot(sa) {
+		add(sa + "." + ns)
 	}
 
 	return allowed
+}
+
+// shortIdentities returns the short spellings of the request's identities:
+// the bare pod name, <pod>.<ns>, <pod>.<ns>.pod, <pod>.<ns>.svc and <sa>.<ns>.
+// It holds them whether or not the default set holds them (a dotted name is
+// not in the default set), so that RequireNamespacedIdentities gives each of
+// them the same denial reason, and so that the deprecation notice also sees an
+// explicit cn equal to a dotted default common name.
+func shortIdentities(pcr *certificatesv1.PodCertificateRequest, clusterFQDN string) map[string]struct{} {
+	ns := pcr.Namespace
+	pod := pcr.Spec.PodName
+	sa := pcr.Spec.ServiceAccountName
+
+	short := make(map[string]struct{})
+	if pod != "" {
+		for _, v := range []string{pod, pod + "." + ns, pod + "." + ns + ".pod", pod + "." + ns + ".svc"} {
+			short[v] = struct{}{}
+		}
+	}
+	if sa != "" {
+		short[sa+"."+ns] = struct{}{}
+	}
+	for v := range verifiedIdentities(pcr, clusterFQDN, true) {
+		delete(short, v)
+	}
+	return short
+}
+
+// hasNoDot reports whether name contains no dot. It is only a dot test: it
+// does not check the 63-character label limit, which validateDNSNames applies
+// to every DNS SAN.
+func hasNoDot(name string) bool {
+	return !strings.Contains(name, ".")
 }
 
 // validateVerifiedIdentities reports an error when any of values is not in the
@@ -198,12 +243,47 @@ func validateDNSNames(names []string) error {
 // Validate checks the options once, at startup: the cluster FQDN is the DNS
 // suffix of every generated and interpolated identity, so it must be a valid
 // DNS name. NewConfig relies on options that have passed it.
+//
+// With RequireNamespacedIdentities, Validate also refuses AllowUnverifiedIdentities,
+// and a cluster FQDN that ends in a "pod" or "svc" label (see
+// ClusterFQDNOverlapsShortForms).
 func (o Options) Validate() error {
-	if o.ClusterFQDN == "" {
-		return nil // DefaultClusterFQDN applies
+	if o.ClusterFQDN != "" { // empty: DefaultClusterFQDN applies
+		if err := validateDNSNames([]string{o.ClusterFQDN}); err != nil {
+			return fmt.Errorf("cluster FQDN %q: %w", o.ClusterFQDN, err)
+		}
 	}
-	if err := validateDNSNames([]string{o.ClusterFQDN}); err != nil {
-		return fmt.Errorf("cluster FQDN %q: %w", o.ClusterFQDN, err)
+	if o.RequireNamespacedIdentities && o.AllowUnverifiedIdentities {
+		return errors.New("--require-namespaced-identities and --allow-unverified-identities cannot both be on: " +
+			"--allow-unverified-identities turns off the verified identity set that --require-namespaced-identities limits")
+	}
+	if o.RequireNamespacedIdentities && o.ClusterFQDNOverlapsShortForms() {
+		fqdn := o.ClusterFQDN
+		if fqdn == "" {
+			fqdn = DefaultClusterFQDN
+		}
+		return fmt.Errorf("cluster FQDN %q ends in a %q label: with --require-namespaced-identities the cluster FQDN must not end in \"pod\" or \"svc\"",
+			fqdn, lastLabel(fqdn))
 	}
 	return nil
+}
+
+// ClusterFQDNOverlapsShortForms reports whether the last label of the cluster
+// FQDN is "pod" or "svc". Then the short form <pod>.<ns>.svc or <pod>.<ns>.pod
+// that the signer issues to a pod with a dotted name can be the same string as
+// the DNS name under the cluster FQDN that it issues to a pod in another
+// namespace. The short forms are in the verified identity
+// set only without RequireNamespacedIdentities, so the controller logs a
+// warning in that mode and refuses to start in the other (ADR-0008).
+func (o Options) ClusterFQDNOverlapsShortForms() bool {
+	fqdn := o.ClusterFQDN
+	if fqdn == "" {
+		fqdn = DefaultClusterFQDN
+	}
+	last := lastLabel(fqdn)
+	return last == "pod" || last == "svc"
+}
+
+func lastLabel(name string) string {
+	return name[strings.LastIndex(name, ".")+1:]
 }

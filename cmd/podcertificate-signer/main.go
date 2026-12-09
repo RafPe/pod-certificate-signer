@@ -82,10 +82,15 @@ const (
 	defaultEnableAnnotationInterpolation = true
 
 	// defaultAllowUnverifiedIdentities is the shipped default for
-	// --allow-unverified-identities: off, so a pod cannot request a certificate
-	// for an identity it does not own. Mirrored by the chart value
+	// --allow-unverified-identities: off, so requested identities are compared
+	// with the verified identity set. Mirrored by the chart value
 	// signer.allow_unverified_identities.
 	defaultAllowUnverifiedIdentities = false
+
+	// defaultRequireNamespacedIdentities is the shipped default for
+	// --require-namespaced-identities: off until 4.0.0 (ADR-0008). Mirrored by
+	// the chart value signer.require_namespaced_identities.
+	defaultRequireNamespacedIdentities = false
 
 	// defaultMetricsSecure is the shipped default for --metrics-secure: the
 	// metrics endpoint is served over HTTPS and every scrape is authenticated
@@ -171,18 +176,23 @@ func registerFlags(fs *flag.FlagSet) *flags {
 	fs.DurationVar(&f.manager.reconcileTimeout, "reconcile-timeout", 5*time.Minute, "Maximum duration of a reconcile before it times out.")
 	fs.BoolVar(&f.certOpts.EnableInterpolation, "enable-annotation-interpolation", defaultEnableAnnotationInterpolation,
 		"Allow ${...} placeholders (e.g. ${pod.name}, ${pod.serviceAccountName}) in certificate configuration annotations, "+
-			"resolved from the verified fields of the PodCertificateRequest. On by default; resolved values remain subject "+
-			"to the identity constraints unless --allow-unverified-identities is set. Set to false to deny any value "+
+			"resolved from the verified fields of the PodCertificateRequest and --cluster-fqdn. On by default; a resolved value is compared "+
+			"as a literal value is (see \"Identity constraints\" in docs/configuration.md). Set to false to deny any value "+
 			"containing ${...} instead of resolving it.")
 	fs.BoolVar(&f.certOpts.HonorCSRSANs, "honor-csr-sans", false,
 		"Honor DNS and IP SANs embedded in the kubelet-generated PKCS#10 CSR when no SAN annotation overrides them. "+
 			"CSR SANs stay subject to the identity constraints unless --allow-unverified-identities is set (CSR DNS SANs "+
-			"must be a verified identity; CSR IP SANs are denied). Kubelet generates empty CSRs today; this prepares for "+
+			"must be a verified identity; CSR IP SANs are denied). Kubelet sends CSRs without SANs today; this prepares for "+
 			"upcoming Kubernetes support for requesting SANs.")
 	fs.BoolVar(&f.certOpts.AllowUnverifiedIdentities, "allow-unverified-identities", defaultAllowUnverifiedIdentities,
-		"Allow cn/san/ip-san/uris annotation values that are not derived from the verified PodCertificateRequest fields "+
-			"(pod name, namespace and serviceAccountName + cluster FQDN), and, with --honor-csr-sans, CSR SANs. Off by default: "+
-			"leaving it off prevents a pod from requesting a certificate for an identity it does not own.")
+		"Turn off the verified identity set that cn/san/uris values and, with --honor-csr-sans, CSR DNS names are "+
+			"compared with, and allow IP SANs. Off by default. The controller does not start when it is on together "+
+			"with --require-namespaced-identities. See \"Identity constraints\" in docs/configuration.md.")
+	fs.BoolVar(&f.certOpts.RequireNamespacedIdentities, "require-namespaced-identities", defaultRequireNamespacedIdentities,
+		"Remove the short forms from the verified identity set, sign no default common name, and require a DNS or "+
+			"URI SAN. Off by default; 4.0.0 turns it on. The controller does not start when it is on together with "+
+			"--allow-unverified-identities, or when the final DNS label of the cluster FQDN is \"pod\" or \"svc\". "+
+			"See \"Identity constraints\" in docs/configuration.md.")
 	fs.BoolVar(&f.certOpts.AllowPodAnnotations, "allow-pod-annotations", defaultAllowPodAnnotations,
 		"Fall back to the pod's own annotations for configuration values the PodCertificateRequest does not carry in "+
 			"spec.unverifiedUserAnnotations. Deprecated and removed in 4.0.0; on by default until then. Set to false once "+
@@ -381,7 +391,18 @@ func validateFlags(f *flags) error {
 		return errors.New("the --cluster-fqdn flag must not be empty")
 	}
 	if err := certOpts.Validate(); err != nil {
-		return fmt.Errorf("invalid --cluster-fqdn: %w", err)
+		return fmt.Errorf("invalid certificate options (--cluster-fqdn, --allow-unverified-identities, --require-namespaced-identities): %w", err)
+	}
+	if certOpts.ClusterFQDNOverlapsShortForms() {
+		logStartWarning("the cluster FQDN ends in a \"pod\" or \"svc\" label, so the signer can issue the same "+
+			"DNS name as a short form to a pod with a dotted name and as a full name to a pod in another namespace; "+
+			"use a different cluster FQDN before you turn on --require-namespaced-identities, which refuses this FQDN",
+			"clusterFQDN", certOpts.ClusterFQDN)
+	}
+	if certOpts.AllowUnverifiedIdentities && !certOpts.RequireNamespacedIdentities {
+		logStartWarning("--allow-unverified-identities is on; 4.0.0 turns --require-namespaced-identities on by default, " +
+			"and the controller does not start with both on, so set --require-namespaced-identities=false explicitly " +
+			"(Helm: signer.require_namespaced_identities: false) before you upgrade to 4.0.0")
 	}
 	if f.auditEnabled {
 		if err := f.audit.Validate(); err != nil {
@@ -389,6 +410,14 @@ func validateFlags(f *flags) error {
 		}
 	}
 	return nil
+}
+
+// logStartWarning logs a start diagnostic at error level. logr has no warning
+// level. --zap-log-level accepts debug, info, error, panic or a positive
+// integer; error level is visible at debug, info, error and the integers, and
+// hidden at panic.
+func logStartWarning(msg string, keysAndValues ...any) {
+	setupLog.Error(nil, "warning: "+msg, keysAndValues...)
 }
 
 // managerConfig carries the controller-manager settings. registerFlags binds

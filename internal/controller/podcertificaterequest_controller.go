@@ -273,8 +273,33 @@ func (r *PodCertificateRequestReconciler) Reconcile(ctx context.Context, req ctr
 				"fingerprint", audit.Fingerprint(cert.Leaf))
 		}
 		logger.Info("issued certificate", keysAndValues...)
+		r.emitIssuedNotices(&pcr, cert, logger)
 	}
 	return ctrl.Result{}, nil
+}
+
+// issuedNotice reports whether a notice describes the issued certificate, so
+// it must wait until the Issued status write has persisted. The other notices
+// explain the signing input and go out before signing.
+func issuedNotice(reason outcome.NonTerminalReason) bool {
+	return reason == outcome.ShortIdentityDeprecated
+}
+
+// emitIssuedNotices logs and records the notices that describe the issued
+// certificate. It runs only after the Issued status write persisted. Event
+// delivery is best-effort: the recorder sends events asynchronously and does
+// not report a failed write, so a lost event never changes issuance.
+func (r *PodCertificateRequestReconciler) emitIssuedNotices(pcr *certificatesv1.PodCertificateRequest, cert *podcertificate.Certificate, logger logr.Logger) {
+	if cert.Config == nil {
+		return
+	}
+	for _, notice := range cert.Config.Notices {
+		if !issuedNotice(notice.Reason) {
+			continue
+		}
+		logger.Info(notice.Message, "reason", notice.Reason)
+		r.EventRecorder.Eventf(pcr, nil, corev1.EventTypeWarning, string(notice.Reason), eventAction, "%s", notice.Message)
+	}
 }
 
 // signRequest runs the signing pipeline for a PodCertificateRequest. The only
@@ -328,6 +353,9 @@ func (r *PodCertificateRequestReconciler) signRequest(ctx context.Context, pcr *
 	// name): the certificate still issues, but the operator must see why a
 	// default was omitted.
 	for _, notice := range cfg.Notices {
+		if issuedNotice(notice.Reason) {
+			continue // emitted after the Issued status write, see emitIssuedNotices
+		}
 		logger.Info(notice.Message, "reason", notice.Reason)
 		r.EventRecorder.Eventf(pcr, nil, corev1.EventTypeWarning, string(notice.Reason), eventAction, "%s", notice.Message)
 	}

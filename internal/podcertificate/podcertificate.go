@@ -37,7 +37,7 @@ type Options struct {
 	// still subject to the identity constraints below: unless
 	// AllowUnverifiedIdentities is set, CSR DNS SANs must clear the same
 	// verified-identity allowlist as annotation values, and CSR IP SANs (which
-	// have no verified derivation) are denied. Kubelet generates empty CSRs
+	// have no verified derivation) are denied. Kubelet sends CSRs without SANs
 	// today, so this is inert until Kubernetes starts embedding requested
 	// SANs; when disabled, CSR SANs are ignored, which the API contract
 	// explicitly allows for signers.
@@ -54,11 +54,20 @@ type Options struct {
 	// fields (pod name, namespace and serviceAccountName + cluster FQDN). It
 	// governs both annotation-provided cn/san/ip-san/uris values and, when
 	// HonorCSRSANs is set, the SANs requested via the CSR. It is off by default:
-	// without it, values that do not derive from a verified identity are denied,
-	// so a pod cannot request a certificate for an identity it does not own. IP
-	// SANs and arbitrary literals have no verified derivation and are always
-	// denied when this is false.
+	// without it, values are compared with the verified identity set as
+	// docs/configuration.md "Identity constraints" states. With it, there is no
+	// such comparison and IP SANs are allowed; the other checks still apply. It
+	// cannot be combined with RequireNamespacedIdentities (see Validate).
 	AllowUnverifiedIdentities bool
+	// RequireNamespacedIdentities limits the verified identity set to the
+	// identities that hold the requester's namespace: the pod DNS names under
+	// the cluster FQDN and the SPIFFE IDs of the pod and its service account.
+	// It removes the short forms (the bare pod name, <pod>.<ns>, <sa>.<ns>,
+	// <pod>.<ns>.pod and <pod>.<ns>.svc), makes the default common name empty,
+	// and requires a DNS or URI SAN, so no certificate carries a name that the
+	// set does not hold. It changes new issuance only. Off by default until
+	// 4.0.0. See ADR-0008.
+	RequireNamespacedIdentities bool
 }
 
 // NewConfig builds the certificate configuration for the given
@@ -110,12 +119,12 @@ func NewConfig(
 		vars:       interpolationVars(pcr, opts.ClusterFQDN),
 		opts:       opts,
 	}
-	// When identity constraints are enforced (the default), annotation-derived
-	// cn/san/uris values must resolve to one of the identities the signer would
-	// itself derive from the verified request fields; anything else is denied.
-	// A nil allowlist means the constraint is off.
+	// When identity constraints are enforced (the default), cn/san/uris values
+	// and selected CSR DNS names are compared with the verified identity set.
+	// A nil set means the constraint is off.
 	if !opts.AllowUnverifiedIdentities {
-		resolver.verified = verifiedIdentities(pcr, opts.ClusterFQDN)
+		resolver.verified = verifiedIdentities(pcr, opts.ClusterFQDN, opts.RequireNamespacedIdentities)
+		resolver.short = shortIdentities(pcr, opts.ClusterFQDN)
 	}
 
 	// The pod author bounds the certificate lifetime via the projected
@@ -133,8 +142,15 @@ func NewConfig(
 
 	defaultDNSNames, dnsLabelTooLong := defaultPodDNSNames(pod.Name, pod.Namespace, opts.ClusterFQDN)
 
+	// The default common name is the bare pod name, a short form. With
+	// RequireNamespacedIdentities there is no default common name (ADR-0008).
+	commonName := defaultCommonName(pod.Name)
+	if opts.RequireNamespacedIdentities {
+		commonName = ""
+	}
+
 	config := &Config{
-		CommonName:         defaultCommonName(pod.Name),
+		CommonName:         commonName,
 		DNSNames:           defaultDNSNames,
 		Duration:           duration,
 		RefreshBefore:      DefaultRefreshBefore,
@@ -178,6 +194,15 @@ func NewConfig(
 		return nil, err
 	}
 	config.Sources = resolver.sources
+	// With RequireNamespacedIdentities, a certificate must carry at least one
+	// SAN. A certificate with only a common name invites a common-name host
+	// name check, and the flag exists to stop names that are not bound to a
+	// namespace from reaching such a check (ADR-0008).
+	if opts.RequireNamespacedIdentities && !opts.AllowUnverifiedIdentities &&
+		len(config.DNSNames) == 0 && len(config.URIs) == 0 && len(config.IPAddresses) == 0 {
+		return nil, errors.New("--require-namespaced-identities requires at least one DNS or URI SAN, and the request has none; " +
+			resolver.noSANHint())
+	}
 	if err := config.Validate(); err != nil {
 		// A denial is all the requester sees, so it carries any notice that
 		// explains it (e.g. why the default DNS SANs were dropped).
@@ -185,6 +210,9 @@ func NewConfig(
 			err = fmt.Errorf("%w (%s)", err, notice.Message)
 		}
 		return nil, err
+	}
+	if notice, ok := resolver.shortIdentityNotice(config); ok {
+		config.Notices = append(config.Notices, notice)
 	}
 
 	return config, nil

@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -58,9 +59,7 @@ func renderChartResult(t *testing.T, values ...string) (string, error) {
 		"--set", "signer.ca.secretRef.name=test-ca",
 		"--set", "signer.name=example.org/signer",
 	)
-	for _, value := range values {
-		args = append(args, "--set", value)
-	}
+	args = append(args, setArgs(values)...)
 	out, err := helmCommand(t, args...).CombinedOutput()
 	return string(out), err
 }
@@ -114,6 +113,145 @@ func TestDeploymentRendersRequireCAHistory(t *testing.T) {
 	out := renderChart(t, "signer.require_ca_history=true")
 	if !strings.Contains(out, "--require-ca-history=true") {
 		t.Errorf("signer.require_ca_history=true did not reach the controller flag:\n%s", out)
+	}
+}
+
+// setArgs turns test values into helm arguments. A value with the prefix
+// "string:" is passed with --set-string, so a test can give a value as a
+// string, as a values file with quotes does.
+func setArgs(values []string) []string {
+	args := make([]string, 0, 2*len(values))
+	for _, value := range values {
+		if v, ok := strings.CutPrefix(value, "string:"); ok {
+			args = append(args, "--set-string", v)
+			continue
+		}
+		args = append(args, "--set", value)
+	}
+	return args
+}
+
+// namespacedFlagRenders are the expectations for signer.require_namespaced_identities.
+// The chart renders the flag only when the value is true, as Go
+// strconv.ParseBool reads it. A false or missing value renders no argument, so
+// the arguments equal those of chart 3.2.0 and a 3.2.0 image still starts.
+var namespacedFlagRenders = []struct {
+	name   string
+	values []string
+	want   bool
+}{
+	{"key missing", nil, false},
+	{"bool false", []string{"signer.require_namespaced_identities=false"}, false},
+	{"bool true", []string{"signer.require_namespaced_identities=true"}, true},
+	{"string false", []string{"string:signer.require_namespaced_identities=false"}, false},
+	{"string true", []string{"string:signer.require_namespaced_identities=true"}, true},
+	{"string True", []string{"string:signer.require_namespaced_identities=True"}, true},
+}
+
+func checkNamespacedFlag(t *testing.T, out string, want bool) {
+	t.Helper()
+	has := strings.Contains(out, "- --require-namespaced-identities=true\n")
+	if has != want {
+		t.Errorf("rendered --require-namespaced-identities=true = %v, want %v:\n%s", has, want, out)
+	}
+	if strings.Contains(out, "--require-namespaced-identities=false") || strings.Contains(out, "--require-namespaced-identities=\n") {
+		t.Errorf("rendered Deployment carries a false or empty --require-namespaced-identities argument:\n%s", out)
+	}
+}
+
+// TestDeploymentRendersRequireNamespacedIdentities checks that the chart value
+// reaches the controller flag only when it is true (ADR-0008).
+func TestDeploymentRendersRequireNamespacedIdentities(t *testing.T) {
+	for _, tc := range namespacedFlagRenders {
+		t.Run(tc.name, func(t *testing.T) {
+			checkNamespacedFlag(t, renderChart(t, tc.values...), tc.want)
+		})
+	}
+}
+
+const (
+	allowKey  = "signer.allow_unverified_identities"
+	strictKey = "signer.require_namespaced_identities"
+)
+
+// The chart defaults do not set signer.require_namespaced_identities, so the
+// chart sees what a release upgraded from 3.2.0 with --reuse-values sees: no
+// key. Then no argument is rendered. With a default in values.yaml, Helm would
+// drop an explicit null instead of passing it to the template.
+func TestChartDefaultsDoNotSetRequireNamespacedIdentities(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join(chartDir(t), "values.yaml"))
+	if err != nil {
+		t.Fatalf("read values.yaml: %v", err)
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "require_namespaced_identities:") {
+			t.Fatalf("values.yaml sets require_namespaced_identities (%q); keep it as a comment only", line)
+		}
+	}
+	checkNamespacedFlag(t, renderChart(t), false)
+}
+
+// An explicit null fails the render, from --set and from a values file.
+func TestChartRejectsNullRequireNamespacedIdentities(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "null.yaml")
+	if err := os.WriteFile(file, []byte("signer:\n  require_namespaced_identities: null\n"), 0o600); err != nil {
+		t.Fatalf("write values: %v", err)
+	}
+	for name, extra := range map[string][]string{
+		"set":  {"--set", strictKey + "=null"},
+		"file": {"-f", file},
+	} {
+		t.Run(name, func(t *testing.T) {
+			args := append([]string{"template", "test", chartDir(t), "--namespace", "pcs-system", "--kube-version", "1.37.0",
+				"--set", "signer.ca.secretRef.name=test-ca", "--set", "signer.name=example.org/signer"}, extra...)
+			out, err := helmCommand(t, args...).CombinedOutput()
+			if err == nil {
+				t.Fatalf("helm template succeeded for an explicit null, want a failure:\n%s", out)
+			}
+			if !strings.Contains(string(out), strictKey+` must be true or false (a Go boolean spelling), got "null"`) {
+				t.Errorf("helm template output = %q, want the null refusal that names %s", out, strictKey)
+			}
+		})
+	}
+}
+
+// The chart refuses both identity values true, as the controller refuses both
+// flags. It reads each value as the binary reads the rendered flag, so a
+// string "false" does not count as true. The existing
+// --allow-unverified-identities argument renders the value as chart 3.2.0 did.
+func TestChartIdentityFlagConflict(t *testing.T) {
+	cases := []struct {
+		name       string
+		values     []string
+		wantFail   bool
+		wantAllow  string
+		wantStrict bool
+	}{
+		{"both bool true", []string{allowKey + "=true", strictKey + "=true"}, true, "", false},
+		{"both string true", []string{"string:" + allowKey + "=true", "string:" + strictKey + "=true"}, true, "", false},
+		{"allow string false, strict true", []string{"string:" + allowKey + "=false", strictKey + "=true"},
+			false, "--allow-unverified-identities=false", true},
+		{"allow true, strict string false", []string{allowKey + "=true", "string:" + strictKey + "=false"},
+			false, "--allow-unverified-identities=true", false},
+		{"allow string true, strict off", []string{"string:" + allowKey + "=true"}, false, "--allow-unverified-identities=true", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := renderChartResult(t, tc.values...)
+			if tc.wantFail {
+				if err == nil || !strings.Contains(out, "cannot both be true") {
+					t.Fatalf("helm template error = %v, want the conflict failure:\n%s", err, out)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("helm template failed: %v\n%s", err, out)
+			}
+			if !strings.Contains(out, "- "+tc.wantAllow+"\n") {
+				t.Errorf("rendered Deployment does not carry %q:\n%s", tc.wantAllow, out)
+			}
+			checkNamespacedFlag(t, out, tc.wantStrict)
+		})
 	}
 }
 
@@ -381,6 +519,45 @@ func TestAuditValuesSchemaAcceptsValidKeyLists(t *testing.T) {
 	} {
 		t.Run(value, func(t *testing.T) {
 			renderChart(t, value)
+		})
+	}
+}
+
+// An explicit value of signer.require_namespaced_identities that is not a Go
+// boolean spelling fails the render and names the key, so a typo cannot turn
+// the flag off without notice. A missing key is not an error (see
+// TestDeploymentRendersRequireNamespacedIdentitiesWithoutTheKey).
+func TestChartRejectsInvalidRequireNamespacedIdentities(t *testing.T) {
+	for _, value := range []string{"TRUEE", "flase", "", "yes", "on"} {
+		t.Run(value, func(t *testing.T) {
+			out, err := renderChartResult(t, "string:"+strictKey+"="+value)
+			if err == nil {
+				t.Fatalf("helm template succeeded for %q, want a failure:\n%s", value, out)
+			}
+			if !strings.Contains(out, strictKey+" must be true or false") {
+				t.Errorf("helm template output = %q, want a message that names %s", out, strictKey)
+			}
+		})
+	}
+	for _, value := range []string{"1", "t", "T", "TRUE", "true", "True", "0", "f", "F", "FALSE", "false", "False"} {
+		t.Run("valid "+value, func(t *testing.T) {
+			if out, err := renderChartResult(t, "string:"+strictKey+"="+value); err != nil {
+				t.Fatalf("helm template failed for %q: %v\n%s", value, err, out)
+			}
+		})
+	}
+}
+
+// The existing key keeps the chart 3.2.0 behavior: the chart renders any value
+// verbatim, and the binary parses it. An invalid spelling renders and then
+// stops the controller at start, as it did in 3.2.0.
+func TestChartRendersAllowUnverifiedIdentitiesVerbatim(t *testing.T) {
+	for _, value := range []string{"false", "true", "flase", "False"} {
+		t.Run(value, func(t *testing.T) {
+			out := renderChart(t, "string:"+allowKey+"="+value)
+			if !strings.Contains(out, "- --allow-unverified-identities="+value+"\n") {
+				t.Errorf("rendered Deployment does not carry --allow-unverified-identities=%s:\n%s", value, out)
+			}
 		})
 	}
 }

@@ -213,10 +213,11 @@ components behave during CA rotation, leader changes and restarts.
   on, it can also create TokenReviews and SubjectAccessReviews. Because `pods`
   is `get`-only, roll out the chart and the image together. See
   [Operations: upgrades](./operations.md#upgrades).
-- **Default-secure identity model.** By default the signer issues certificates
-  only for the apiserver-verified identity of the requesting pod. The default
-  extended key usage is `serverAuth` only. See
-  [Configuration: identity constraints](./configuration.md#identity-constraints).
+- **Default-secure identity model.** By default the signer compares requested
+  identities with a set that it derives from the apiserver-verified fields of
+  the request, as
+  [Configuration: identity constraints](./configuration.md#what-the-signer-compares)
+  states. The default extended key usage is `serverAuth`.
 - **CA private key handling.** The chart mounts the signing key read-only from
   a Secret. The controller holds the key in memory and reloads it on rotation
   without a restart. [SECURITY.md](../SECURITY.md) has the full threat model

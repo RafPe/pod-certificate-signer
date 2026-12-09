@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/x509"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 
 	certificatesv1 "k8s.io/api/certificates/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -300,5 +302,201 @@ func TestLongPodNameNoDefaultSANCollision(t *testing.T) {
 	b := build(prefix + "y")
 	if len(a.DNSNames) != 0 || len(b.DNSNames) != 0 {
 		t.Fatalf("want no default DNS SANs for over-long names, got a=%v b=%v", a.DNSNames, b.DNSNames)
+	}
+}
+
+// dottedRequest returns a request and its pod for the given pod name,
+// namespace and service account, so tests can exercise names with dots.
+func dottedRequest(podName, namespace, serviceAccount string, userAnnotations map[string]string) (*certificatesv1.PodCertificateRequest, *corev1.Pod) {
+	pcr := testPCR(userAnnotations)
+	pcr.Namespace = namespace
+	pcr.Spec.PodName = podName
+	pcr.Spec.ServiceAccountName = serviceAccount
+	pod := testPod(nil)
+	pod.Name = podName
+	pod.Namespace = namespace
+	return pcr, pod
+}
+
+// A pod or service-account name with a dot must not make a name of another
+// namespace, or a name outside the cluster, claimable through a form that has
+// no fixed suffix: the bare pod name, <pod>.<ns> and <sa>.<ns>. See
+// docs/adr/0008-single-label-short-identity-forms.md.
+func TestDottedNameShortFormsDenied(t *testing.T) {
+	interpolated := Options{EnableInterpolation: true}
+	cases := []struct {
+		name, pod, ns, sa, key, value string
+	}{
+		// The names of the reported finding: the pod name is a DNS name of the
+		// Service tool-server in namespace tools, or of the API server Service.
+		{"bare pod name: Service short form", "tool-server.tools", "agents", "default", "-san", "tool-server.tools"},
+		{"bare pod name: Service .svc form", "tool-server.tools.svc", "agents", "default", "-san", "tool-server.tools.svc"},
+		{"bare pod name: Service FQDN", "tool-server.tools.svc.cluster.local", "agents", "default", "-san", "tool-server.tools.svc.cluster.local"},
+		{"bare pod name: Service FQDN from namespace default", "tool-server.tools.svc.cluster.local", "default", "default", "-san", "tool-server.tools.svc.cluster.local"},
+		{"bare pod name: API server Service", "kubernetes.default.svc", "agents", "default", "-san", "kubernetes.default.svc"},
+		{"bare pod name: interpolated", "kubernetes.default.svc", "agents", "default", "-san", "${pod.name}"},
+		{"bare pod name: headless pod DNS name of another namespace", "web-0.nginx.prod.svc.cluster.local", "agents", "default", "-san", "${pod.name}"},
+		{"bare pod name: pod DNS name of another namespace", "10-244-0-5.prod.pod.cluster.local", "agents", "default", "-san", "${pod.name}"},
+		{"bare pod name: name outside the cluster", "www.example.com", "agents", "default", "-san", "${pod.name}"},
+		// <pod>.<ns> with a namespace name that is the last label of the target.
+		{"pod short form: namespace svc", "kubernetes.default", "svc", "default", "-san", "${pod.name}.${pod.namespace}"},
+		{"pod short form: namespace local", "tool-server.tools.svc.cluster", "local", "default", "-san", "${pod.name}.${pod.namespace}"},
+		{"pod short form: namespace internal", "db.corp", "internal", "default", "-san", "db.corp.internal"},
+		{"pod short form: headless pod short name in the same namespace", "web-0.nginx", "prod", "default", "-san", "web-0.nginx.prod"},
+		// <sa>.<ns> with a dotted service-account name.
+		{"service-account short form: namespace svc", "mypod", "svc", "kubernetes.default", "-san", "${pod.serviceAccountName}.${pod.namespace}"},
+		{"service-account short form: namespace local", "mypod", "local", "tool-server.tools.svc.cluster", "-san", "tool-server.tools.svc.cluster.local"},
+		// The common name: only the default value is accepted for a dotted pod.
+		{"cn: dotted pod short form", "kubernetes.default", "svc", "default", "-cn", "${pod.name}.${pod.namespace}"},
+		{"cn: dotted service-account short form", "mypod", "svc", "kubernetes.default", "-cn", "kubernetes.default.svc"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pcr, pod := dottedRequest(tc.pod, tc.ns, tc.sa, map[string]string{testSignerName + tc.key: tc.value})
+			config, err := NewConfig(context.Background(), pcr, pod, testCSR(nil), interpolated)
+			if err == nil {
+				t.Fatalf("NewConfig(pod=%s/%s, sa=%s, %s=%q) = CN %q, DNS %v, URIs %v; want a denial",
+					tc.ns, tc.pod, tc.sa, tc.key, tc.value, config.CommonName, config.DNSNames, config.URIs)
+			}
+			if !strings.Contains(err.Error(), "not derived from a verified pod identity") {
+				t.Errorf("denial = %q, want the verified-identity denial", err)
+			}
+		})
+	}
+}
+
+// CSR-requested DNS names clear the same allowlist, so the bare dotted pod name
+// is denied on that path too.
+func TestDottedPodNameDeniedAsCSRSAN(t *testing.T) {
+	pcr, pod := dottedRequest("kubernetes.default.svc", "agents", "default", nil)
+	csr := testCSR(&CSR{DNSNames: []string{"kubernetes.default.svc"}})
+	if _, err := NewConfig(context.Background(), pcr, pod, csr, Options{HonorCSRSANs: true}); err == nil {
+		t.Fatal("want a denial for the CSR DNS name kubernetes.default.svc, got nil")
+	}
+}
+
+// The forms of a dotted pod that keep the namespace in a fixed position stay
+// claimable, and a single-label pod or service account keeps every form it had.
+func TestDottedNameAnchoredFormsAccepted(t *testing.T) {
+	interpolated := Options{EnableInterpolation: true}
+	cases := []struct {
+		name, pod, ns, sa, key, value, want string
+	}{
+		{"dotted pod: .svc FQDN", "web.v2", "prod", "default", "-san", "${pod.name}.${pod.namespace}.svc.${cluster.fqdn}", "web.v2.prod.svc.cluster.local"},
+		{"dotted pod: .pod FQDN", "web.v2", "prod", "default", "-san", "${pod.name}.${pod.namespace}.pod.${cluster.fqdn}", "web.v2.prod.pod.cluster.local"},
+		{"dotted pod: .svc short", "web.v2", "prod", "default", "-san", "${pod.name}.${pod.namespace}.svc", "web.v2.prod.svc"},
+		{"dotted pod: .pod short", "web.v2", "prod", "default", "-san", "${pod.name}.${pod.namespace}.pod", "web.v2.prod.pod"},
+		{"dotted pod: SPIFFE pod ID", "web.v2", "prod", "default", "-uris", "spiffe://${cluster.fqdn}/ns/${pod.namespace}/pod/${pod.name}", "spiffe://cluster.local/ns/prod/pod/web.v2"},
+		{"dotted pod: default common name", "web.v2", "prod", "default", "-cn", "${pod.name}", "web.v2"},
+		{"dotted service account: SPIFFE ID", "web", "prod", "team.api", "-uris", "spiffe://${cluster.fqdn}/ns/${pod.namespace}/sa/${pod.serviceAccountName}", "spiffe://cluster.local/ns/prod/sa/team.api"},
+		{"single-label pod: bare name", "web", "prod", "default", "-san", "${pod.name}", "web"},
+		{"single-label pod: short form", "web", "prod", "default", "-san", "${pod.name}.${pod.namespace}", "web.prod"},
+		{"single-label pod: literal short form", "web", "prod", "default", "-san", "web.prod", "web.prod"},
+		{"single-label service account: short form", "web", "prod", "api", "-san", "${pod.serviceAccountName}.${pod.namespace}", "api.prod"},
+		{"single-label pod: common name", "web", "prod", "default", "-cn", "${pod.name}", "web"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pcr, pod := dottedRequest(tc.pod, tc.ns, tc.sa, map[string]string{testSignerName + tc.key: tc.value})
+			config, err := NewConfig(context.Background(), pcr, pod, testCSR(nil), interpolated)
+			if err != nil {
+				t.Fatalf("NewConfig(pod=%s/%s, sa=%s, %s=%q): %v", tc.ns, tc.pod, tc.sa, tc.key, tc.value, err)
+			}
+			var got string
+			switch tc.key {
+			case "-san":
+				if len(config.DNSNames) == 1 {
+					got = config.DNSNames[0]
+				}
+			case "-uris":
+				if len(config.URIs) == 1 {
+					got = config.URIs[0].String()
+				}
+			case "-cn":
+				got = config.CommonName
+			}
+			if got != tc.want {
+				t.Errorf("%s resolved to %q (CN %q, DNS %v, URIs %v), want %q", tc.key, got, config.CommonName, config.DNSNames, config.URIs, tc.want)
+			}
+		})
+	}
+}
+
+// A dotted pod with no annotations still gets a certificate: the common name is
+// the pod name and the default DNS SANs keep the namespace in a fixed position.
+// The DNS SANs also stop a TLS client from falling back to the common name.
+func TestDottedPodNameDefaults(t *testing.T) {
+	pcr, pod := dottedRequest("kubernetes.default.svc", "agents", "default", nil)
+	config, err := NewConfig(context.Background(), pcr, pod, testCSR(nil), Options{})
+	if err != nil {
+		t.Fatalf("NewConfig: %v", err)
+	}
+	if config.CommonName != "kubernetes.default.svc" {
+		t.Errorf("CommonName = %q, want the pod name", config.CommonName)
+	}
+	want := []string{
+		"kubernetes.default.svc.agents.pod.cluster.local",
+		"kubernetes.default.svc.agents.svc.cluster.local",
+	}
+	if !reflect.DeepEqual(config.DNSNames, want) {
+		t.Errorf("DNSNames = %v, want %v", config.DNSNames, want)
+	}
+}
+
+// --allow-unverified-identities lifts the allowlist, the dotted-name rule
+// included. The escape hatch is unchanged.
+func TestDottedPodNameAllowedWithUnverifiedIdentities(t *testing.T) {
+	pcr, pod := dottedRequest("kubernetes.default.svc", "agents", "default", map[string]string{testSignerName + "-san": "kubernetes.default.svc"})
+	config, err := NewConfig(context.Background(), pcr, pod, testCSR(nil), Options{AllowUnverifiedIdentities: true})
+	if err != nil {
+		t.Fatalf("NewConfig: %v", err)
+	}
+	if !reflect.DeepEqual(config.DNSNames, []string{"kubernetes.default.svc"}) {
+		t.Errorf("DNSNames = %v, want [kubernetes.default.svc]", config.DNSNames)
+	}
+}
+
+// verifiedIdentities is the one implementation of the allowlist. This test pins
+// its exact contents for a dotted and a single-label pod and service account.
+func TestVerifiedIdentitiesSet(t *testing.T) {
+	keys := func(set map[string]struct{}) []string {
+		out := make([]string, 0, len(set))
+		for k := range set {
+			out = append(out, k)
+		}
+		sort.Strings(out)
+		return out
+	}
+	cases := []struct {
+		name, pod, sa string
+		want          []string
+	}{
+		{"single labels", "web", "api", []string{
+			"api.prod",
+			"spiffe://cluster.local/ns/prod/pod/web",
+			"spiffe://cluster.local/ns/prod/sa/api",
+			"web",
+			"web.prod",
+			"web.prod.pod",
+			"web.prod.pod.cluster.local",
+			"web.prod.svc",
+			"web.prod.svc.cluster.local",
+		}},
+		{"dotted names", "web.v2", "team.api", []string{
+			"spiffe://cluster.local/ns/prod/pod/web.v2",
+			"spiffe://cluster.local/ns/prod/sa/team.api",
+			"web.v2.prod.pod",
+			"web.v2.prod.pod.cluster.local",
+			"web.v2.prod.svc",
+			"web.v2.prod.svc.cluster.local",
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pcr, _ := dottedRequest(tc.pod, "prod", tc.sa, nil)
+			if got := keys(verifiedIdentities(pcr, DefaultClusterFQDN, false)); !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("verifiedIdentities = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

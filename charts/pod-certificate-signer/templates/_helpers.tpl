@@ -98,3 +98,39 @@ Create the name of the service account to use
 {{- default "default" .Values.serviceAccount.name }}
 {{- end }}
 {{- end }}
+
+{{/*
+parseBool prints "true" or "false" for a value, as Go strconv.ParseBool
+reads it for the controller flags: 1, t, T, TRUE, true and True are true.
+Everything else, a missing value included, is false. The chart uses it so that
+a template check reads a value as the controller binary reads the rendered
+flag (a string "false" is false, not a non-empty string).
+*/}}
+{{- define "pod-certificate-signer.parseBool" -}}
+{{- has (toString .) (list "1" "t" "T" "TRUE" "true" "True") -}}
+{{- end -}}
+
+{{/*
+requireNamespacedIdentities prints "true" or "false" for
+signer.require_namespaced_identities. A missing key is false: a release
+installed before 3.2.1 and upgraded with --reuse-values has none, and the
+chart defaults (values.yaml) do not set it, so that Helm keeps an explicit
+null. A present value must be a boolean spelling that Go strconv.ParseBool
+accepts; any other value, null included, fails the render, so a typo cannot
+turn the flag off without notice.
+*/}}
+{{- define "pod-certificate-signer.requireNamespacedIdentities" -}}
+{{- if hasKey .Values.signer "require_namespaced_identities" -}}
+{{- $raw := .Values.signer.require_namespaced_identities -}}
+{{- $v := ternary "null" (toString $raw) (kindIs "invalid" $raw) -}}
+{{- if has $v (list "1" "t" "T" "TRUE" "true" "True") -}}
+true
+{{- else if has $v (list "0" "f" "F" "FALSE" "false" "False") -}}
+false
+{{- else -}}
+{{- fail (printf "signer.require_namespaced_identities must be true or false (a Go boolean spelling), got %q" $v) -}}
+{{- end -}}
+{{- else -}}
+false
+{{- end -}}
+{{- end -}}
