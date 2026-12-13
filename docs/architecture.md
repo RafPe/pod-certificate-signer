@@ -52,7 +52,7 @@ sequenceDiagram
                 CA-->>Rec: Error
                 Rec->>API: Update status: Failed, emit Event
             else Signed
-                CA-->>Rec: Certificate chain (leaf, then CA)
+                CA-->>Rec: Certificate chain (leaf, CA, then CA issuers)
                 Rec->>API: Update status: Issued, emit Event
             end
         end
