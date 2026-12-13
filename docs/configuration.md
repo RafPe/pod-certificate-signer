@@ -1127,6 +1127,27 @@ signer:
       mountPath: /app/signer/ca
 ```
 
+#### Intermediate CAs
+
+The signing CA can be an intermediate CA. Put the signing CA first in
+`tls.crt` and its issuers after it, as cert-manager writes `tls.crt`. The
+signer returns this chain in each `certificateChain`: the leaf, the signing CA
+and then its issuers. It does not return a self-signed root at the end of
+`tls.crt`. Verifiers must hold that root as their trust anchor. When `tls.crt`
+holds only the signing CA, the chain is the leaf and the signing CA.
+
+The signer reads the chain each time that it loads the CA, so a CA reload also
+reloads the chain. It refuses the files in these cases:
+
+- The first certificate in `tls.crt` does not match `tls.key`.
+- A certificate in `tls.crt` is not signed by the certificate after it.
+
+At startup the signer then does not start. On a reload it keeps the last good
+CA and chain and records a failed reload. Sign also checks each link of the
+chain that it returns. A broken link fails the request with `SigningFailed` and
+a `failed` audit record. The signer does not check the validity period of the
+issuers after the signing CA.
+
 ### Metrics authentication
 
 The metrics endpoint (`:9090/metrics`) is **secure by default**
