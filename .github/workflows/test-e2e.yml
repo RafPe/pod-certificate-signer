@@ -101,14 +101,21 @@ jobs:
             -f state=pending -f context=gate:e2e -f description="${description}" -f target_url="${RUN_URL}"
 
   test-e2e:
-    name: "test:e2e"
+    name: "test:e2e (Kubernetes ${{ matrix.kubernetes }})"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kubernetes: "1.37.0"
+            config: kind/kind-config.yaml
+          - kubernetes: "1.38.0"
+            config: kind/kind-config-mldsa.yaml
     needs: [gate]
     if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
       contents: read
-      statuses: write
     steps:
       - name: Clone the code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -140,6 +147,8 @@ jobs:
         run: make vet-e2e lint-e2e
 
       - name: Running Test e2e
+        env:
+          KIND_CONFIG_E2E: ${{ matrix.config }}
         run: make test-e2e
 
       # make test-e2e tears the cluster down from an EXIT trap, so this is a
@@ -149,14 +158,24 @@ jobs:
         if: always()
         run: kind delete cluster --name pcs-e2e || true
 
-      # Not always(): a run that a newer push cancels must not report a
-      # result, so gate:e2e stays pending until the newer run finishes.
+  # Only one job may publish the final status. A superseded run leaves it pending.
+  report:
+    name: "test:e2e:report"
+    needs: [gate, test-e2e]
+    if: >-
+      ${{ !cancelled() && needs.gate.outputs.run == 'true' &&
+      github.event_name == 'pull_request' && inputs.called != true &&
+      github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
       - name: Publish gate:e2e
-        if: ${{ !cancelled() && github.event_name == 'pull_request' && inputs.called != true && github.event.pull_request.head.repo.full_name == github.repository }}
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.event.pull_request.head.sha }}
-          RESULT: ${{ job.status }}
+          RESULT: ${{ needs.test-e2e.result }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail

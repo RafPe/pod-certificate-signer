@@ -43,6 +43,7 @@ ENVTEST_K8S_VERSION ?= 1.37.0
 # Kind cluster names.
 KIND_CLUSTER_DEV ?= pcs-dev
 KIND_CLUSTER_E2E ?= pcs-e2e
+KIND_CONFIG_E2E ?= $(SRC_ROOT)/kind/kind-config.yaml
 
 ##@ General
 
@@ -137,7 +138,7 @@ test-e2e: fmt vet ## Run the e2e tests. Expected an isolated environment using K
 	# matched name out of the target's output, matching kind-start below.
 	@if ! $(GO_TOOL) kind get clusters | grep -qx "$(KIND_CLUSTER_E2E)"; then \
 		echo "Creating e2e Kind cluster '$(KIND_CLUSTER_E2E)' ..."; \
-		$(GO_TOOL) kind create cluster --name $(KIND_CLUSTER_E2E) --config $(SRC_ROOT)/kind/kind-config.yaml; \
+		$(GO_TOOL) kind create cluster --name $(KIND_CLUSTER_E2E) --config "$(KIND_CONFIG_E2E)"; \
 	fi
 	# The cluster teardown runs from an EXIT trap, not as a following recipe
 	# line: a failing `go test` aborts the recipe, and without the trap the Kind

@@ -1,0 +1,10 @@
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+# Kubernetes 1.38 can default to 1.37 compatibility. Enable the gate on
+# both the API server and kubelet so the ML-DSA projection tests run.
+featureGates:
+  PodCertificateMLDSA: true
+nodes:
+- role: control-plane
+  # Use the multi-architecture GA build until kind publishes a 1.38 image.
+  image: "ghcr.io/rafpe/kind-node:v1.38.0@sha256:c0b1c6fc8d0ff27d811d12077d0d16e40f0b2701a2bc2f72842903c886233f98"
