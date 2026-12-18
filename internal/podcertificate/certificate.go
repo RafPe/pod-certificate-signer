@@ -133,8 +133,8 @@ func (c *Config) Validate() error {
 }
 
 // keyUsageFor returns the KeyUsage bits appropriate for the subject key type.
-// keyEncipherment only has meaning for RSA key transport; for ECDSA and
-// Ed25519 keys digitalSignature is the only applicable usage.
+// keyEncipherment only has meaning for RSA key transport; for ECDSA, Ed25519
+// and ML-DSA keys digitalSignature is the only applicable usage.
 func keyUsageFor(alg x509.PublicKeyAlgorithm) x509.KeyUsage {
 	if alg == x509.RSA {
 		return x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment

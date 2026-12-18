@@ -22,6 +22,7 @@ package e2e
 import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rsa"
 	"crypto/x509"
 	"fmt"
@@ -71,6 +72,10 @@ type projectionKeyType struct {
 	// otherwise.
 	curveName string
 	rsaBits   int
+
+	// mldsaParameters is the expected ML-DSA parameter set ("ML-DSA-65") for
+	// an ML-DSA key, empty otherwise.
+	mldsaParameters string
 
 	// keyUsage is the exact KeyUsage the certificate must carry. It is stated
 	// per row rather than derived, because the rule under test is precisely
@@ -136,6 +141,34 @@ var supportedProjectionKeyTypes = []projectionKeyType{
 	},
 }
 
+// mldsaProjectionKeyTypes are the key types Kubernetes 1.38 adds behind the
+// PodCertificateMLDSA feature gate. They are kept apart from
+// supportedProjectionKeyTypes because a cluster without the gate refuses them
+// at admission. See clusterServesMLDSA.
+var mldsaProjectionKeyTypes = []projectionKeyType{
+	{
+		keyType:         "MLDSA44",
+		algorithm:       x509.MLDSA,
+		probeAlgorithm:  "ML-DSA",
+		mldsaParameters: "ML-DSA-44",
+		keyUsage:        x509.KeyUsageDigitalSignature,
+	},
+	{
+		keyType:         "MLDSA65",
+		algorithm:       x509.MLDSA,
+		probeAlgorithm:  "ML-DSA",
+		mldsaParameters: "ML-DSA-65",
+		keyUsage:        x509.KeyUsageDigitalSignature,
+	},
+	{
+		keyType:         "MLDSA87",
+		algorithm:       x509.MLDSA,
+		probeAlgorithm:  "ML-DSA",
+		mldsaParameters: "ML-DSA-87",
+		keyUsage:        x509.KeyUsageDigitalSignature,
+	},
+}
+
 // defineKeyTypeAndLifetimeTests is called from the chart-defaults install
 // profile (install_profiles_test.go), so nothing here runs with a feature flag
 // on.
@@ -192,43 +225,40 @@ func defineKeyTypeAndLifetimeTests() {
 		)
 
 		DescribeTable("issues a conformant certificate for every supported key type",
-			keyTypeMatrix(func(want projectionKeyType) {
-				podName := "pcs-keytype-" + strings.ToLower(want.keyType)
+			keyTypeMatrix(supportedProjectionKeyTypes, func(want projectionKeyType) {
+				expectKeyTypeIssued(want, trustAnchors)
+			})...,
+		)
 
-				By("creating a probe workload requesting a " + want.keyType + " keypair")
-				pod := createCertTestPod(certTestPod{
-					name:                   podName,
-					keyType:                want.keyType,
-					image:                  workloadProbeImage,
-					args:                   probeArgs(podName, report.RoleServer),
-					clusterTrustBundleName: trustBundleName,
+		// The ML-DSA rows need Kubernetes 1.38 with PodCertificateMLDSA
+		// enabled. Without the gate, the admission spec below proves the key
+		// types are refused before any request reaches the signer, and the
+		// issuance rows are skipped.
+		It("admits the ML-DSA key types exactly when the feature gate is enabled", func() {
+			served := clusterServesMLDSA()
+			for _, want := range mldsaProjectionKeyTypes {
+				output, err := dryRunCertTestPod(certTestPod{
+					name:    "pcs-keytype-admission",
+					keyType: want.keyType,
 				})
+				if served {
+					Expect(err).NotTo(HaveOccurred(),
+						"kube-apiserver with PodCertificateMLDSA must accept %q: %s", want.keyType, output)
+					continue
+				}
+				Expect(err).To(HaveOccurred(),
+					"kube-apiserver without PodCertificateMLDSA must reject %q: %s", want.keyType, output)
+				Expect(output).To(ContainSubstring("keyType"),
+					"the rejection must name the offending field")
+			}
+		})
 
-				By("waiting for the PodCertificateRequest to be issued")
-				chain := expectIssued(pod)
-				request := getPodCertificateRequest(pod)
-
-				By("verifying the leaf carries the requested key and the signer's exact defaults")
-				expectConformantLeaf(pod, chain, trustAnchors, want)
-
-				By("verifying the status timestamps describe the certificate that was issued")
-				expectStatusTimes(request, chain[0], defaultRefreshBefore)
-
-				By("waiting for the pod to run with the projected credential")
-				expectPodRunning(pod)
-
-				By("verifying the workload holds a private key that matches the issued leaf")
-				// This is the assertion the suite cannot make from outside: the
-				// probe is the only party holding the private key kubelet
-				// generated, and bundle.keyMatchesLeaf (asserted by
-				// expectProbeReport) is what proves the certificate was issued
-				// for that key and not for some other.
-				observed := expectProbeReport(pod, report.RoleServer)
-				Expect(observed.Facts.LeafKeyAlgorithm).To(Equal(want.probeAlgorithm),
-					"the projected leaf must carry a %s key", want.probeAlgorithm)
-				Expect(observed.Facts.ChainSHA256).To(Equal(certificateFingerprints(chain)),
-					"the projected chain must be the one the request status published, "+
-						"otherwise the assertions above describe a different certificate")
+		DescribeTable("issues a conformant certificate for every ML-DSA key type",
+			keyTypeMatrix(mldsaProjectionKeyTypes, func(want projectionKeyType) {
+				if !clusterServesMLDSA() {
+					Skip("ML-DSA projection key types need Kubernetes 1.38 with the PodCertificateMLDSA feature gate")
+				}
+				expectKeyTypeIssued(want, trustAnchors)
 			})...,
 		)
 
@@ -316,6 +346,52 @@ func defineKeyTypeAndLifetimeTests() {
 	})
 }
 
+// expectKeyTypeIssued runs a probe workload that requests a want.keyType key
+// and asserts the signer issues a conformant certificate for it, which the
+// workload can use: the probe signs and verifies a message and completes TLS
+// handshakes with the projected credential.
+func expectKeyTypeIssued(want projectionKeyType, trustAnchors []*x509.Certificate) {
+	GinkgoHelper()
+
+	podName := "pcs-keytype-" + strings.ToLower(want.keyType)
+
+	By("creating a probe workload requesting a " + want.keyType + " keypair")
+	pod := createCertTestPod(certTestPod{
+		name:                   podName,
+		keyType:                want.keyType,
+		image:                  workloadProbeImage,
+		args:                   probeArgs(podName, report.RoleServer),
+		clusterTrustBundleName: trustBundleName,
+	})
+
+	By("waiting for the PodCertificateRequest to be issued")
+	chain := expectIssued(pod)
+	request := getPodCertificateRequest(pod)
+
+	By("verifying the leaf carries the requested key and the signer's exact defaults")
+	expectConformantLeaf(pod, chain, trustAnchors, want)
+
+	By("verifying the status timestamps describe the certificate that was issued")
+	expectStatusTimes(request, chain[0], defaultRefreshBefore)
+
+	By("waiting for the pod to run with the projected credential")
+	expectPodRunning(pod)
+
+	By("verifying the workload holds a private key that matches the issued leaf")
+	// This is the assertion the suite cannot make from outside: the
+	// probe is the only party holding the private key kubelet
+	// generated, and bundle.keyMatchesLeaf (asserted by
+	// expectProbeReport) is what proves the certificate was issued
+	// for that key and not for some other. bundle.signsMessage proves
+	// the workload can sign with that key and verify with the leaf.
+	observed := expectProbeReport(pod, report.RoleServer)
+	Expect(observed.Facts.LeafKeyAlgorithm).To(Equal(want.probeAlgorithm),
+		"the projected leaf must carry a %s key", want.probeAlgorithm)
+	Expect(observed.Facts.ChainSHA256).To(Equal(certificateFingerprints(chain)),
+		"the projected chain must be the one the request status published, "+
+			"otherwise the assertions above describe a different certificate")
+}
+
 // keyTypeMatrix renders the spec body and one entry per supported key type as
 // the arguments DescribeTable takes.
 //
@@ -323,10 +399,10 @@ func defineKeyTypeAndLifetimeTests() {
 // ...any, so a []TableEntry cannot be spread after the body function - and a
 // hand-written row per key type is exactly the kind of list that drifts away
 // from supportedProjectionKeyTypes above.
-func keyTypeMatrix(body func(projectionKeyType)) []any {
-	args := make([]any, 0, len(supportedProjectionKeyTypes)+1)
+func keyTypeMatrix(keyTypes []projectionKeyType, body func(projectionKeyType)) []any {
+	args := make([]any, 0, len(keyTypes)+1)
 	args = append(args, body)
-	for _, keyType := range supportedProjectionKeyTypes {
+	for _, keyType := range keyTypes {
 		args = append(args, Entry(keyType.keyType, keyType))
 	}
 	return args
@@ -370,6 +446,11 @@ func expectConformantLeaf(
 		Expect(ok).To(BeTrue(), "an RSA request must yield an RSA public key, got %T", leaf.PublicKey)
 		Expect(key.N.BitLen()).To(Equal(want.rsaBits),
 			"the certificate must carry the modulus size the projection requested")
+	case x509.MLDSA:
+		key, ok := leaf.PublicKey.(*mldsa.PublicKey)
+		Expect(ok).To(BeTrue(), "an ML-DSA request must yield an ML-DSA public key, got %T", leaf.PublicKey)
+		Expect(key.Parameters().String()).To(Equal(want.mldsaParameters),
+			"the certificate must carry the parameter set the projection requested")
 	default:
 		Fail(fmt.Sprintf("unhandled public key algorithm %s in the key-type matrix", want.algorithm))
 	}

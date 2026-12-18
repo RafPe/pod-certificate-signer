@@ -18,8 +18,13 @@ package main
 
 import (
 	"bytes"
+	"crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
@@ -59,10 +64,17 @@ const (
 func issueLeaf(t *testing.T, ca *testutil.KeyPair, ekus []x509.ExtKeyUsage, dnsNames []string) (ed25519.PrivateKey, *x509.Certificate) {
 	t.Helper()
 
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatalf("generate leaf key: %v", err)
 	}
+	return priv, issueLeafForKey(t, ca, priv, ekus, dnsNames)
+}
+
+// issueLeafForKey signs a leaf for the public half of key with the given CA.
+func issueLeafForKey(t *testing.T, ca *testutil.KeyPair, key crypto.Signer, ekus []x509.ExtKeyUsage, dnsNames []string) *x509.Certificate {
+	t.Helper()
+
 	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
 	if err != nil {
 		t.Fatalf("generate serial: %v", err)
@@ -77,7 +89,7 @@ func issueLeaf(t *testing.T, ca *testutil.KeyPair, ekus []x509.ExtKeyUsage, dnsN
 		ExtKeyUsage:  ekus,
 		DNSNames:     dnsNames,
 	}
-	der, err := x509.CreateCertificate(rand.Reader, template, ca.Cert, pub, ca.Key)
+	der, err := x509.CreateCertificate(rand.Reader, template, ca.Cert, key.Public(), ca.Key)
 	if err != nil {
 		t.Fatalf("sign leaf: %v", err)
 	}
@@ -85,12 +97,12 @@ func issueLeaf(t *testing.T, ca *testutil.KeyPair, ekus []x509.ExtKeyUsage, dnsN
 	if err != nil {
 		t.Fatalf("parse leaf: %v", err)
 	}
-	return priv, leaf
+	return leaf
 }
 
 // writeBundle writes a credential bundle in kubelet's layout: the PKCS#8
 // private key first, then the certificate chain.
-func writeBundle(t *testing.T, dir string, key ed25519.PrivateKey, chain ...*x509.Certificate) string {
+func writeBundle(t *testing.T, dir string, key crypto.Signer, chain ...*x509.Certificate) string {
 	t.Helper()
 
 	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
@@ -421,4 +433,55 @@ func detail(t *testing.T, got report.Report, name string) string {
 	}
 	t.Fatalf("check %s was not recorded\n%s", name, got)
 	return ""
+}
+
+// The workload must be able to sign a message with the projected private key
+// and verify it with the projected leaf, for every key type a projection can
+// request. The ML-DSA rows are the key types Kubernetes 1.38 adds behind the
+// PodCertificateMLDSA feature gate.
+func TestProbeSignsMessageWithEachKeyType(t *testing.T) {
+	keys := map[string]func() (crypto.Signer, error){
+		"ED25519": func() (crypto.Signer, error) {
+			_, key, err := ed25519.GenerateKey(rand.Reader)
+			return key, err
+		},
+		"ECDSAP256": func() (crypto.Signer, error) { return ecdsa.GenerateKey(elliptic.P256(), rand.Reader) },
+		"RSA3072":   func() (crypto.Signer, error) { return rsa.GenerateKey(rand.Reader, 3072) },
+		"MLDSA44":   func() (crypto.Signer, error) { return mldsa.GenerateKey(mldsa.MLDSA44()) },
+		"MLDSA65":   func() (crypto.Signer, error) { return mldsa.GenerateKey(mldsa.MLDSA65()) },
+		"MLDSA87":   func() (crypto.Signer, error) { return mldsa.GenerateKey(mldsa.MLDSA87()) },
+	}
+	for name, generate := range keys {
+		t.Run(name, func(t *testing.T) {
+			key, err := generate()
+			if err != nil {
+				t.Fatalf("generate %s key: %v", name, err)
+			}
+			f := newFixture(t, report.RoleServer)
+			leaf := issueLeafForKey(t, f.ca, key, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, []string{testAllowedDNS})
+			f.cfg.bundlePath = writeBundle(t, t.TempDir(), key, leaf, f.ca.Cert)
+
+			got := probe(f.cfg)
+			requireAllPassed(t, got)
+			if !slices.Contains(got.CheckNames(), report.CheckBundleSignsMessage) {
+				t.Fatalf("check %s was not recorded\n%s", report.CheckBundleSignsMessage, got)
+			}
+		})
+	}
+}
+
+// A key that does not belong to the leaf must not pass the signature check,
+// so the check cannot succeed by verifying against the key it signed with.
+func TestSignsMessageRejectsForeignLeaf(t *testing.T) {
+	f := newFixture(t, report.RoleServer)
+	key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+
+	r := &reporter{}
+	if r.checkSignsMessage(key, f.leaf) {
+		t.Fatalf("a signature by a foreign key verified against leaf %s", fingerprint(f.leaf))
+	}
+	requireFailed(t, r.report, report.CheckBundleSignsMessage)
 }

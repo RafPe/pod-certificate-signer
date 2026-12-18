@@ -388,7 +388,8 @@ Three series stay at zero on a healthy cluster. This is not a fault:
   records the rare case where the signer's live pod read occurs first.
 - **`denied{reason="UnsupportedKeyType"}` and `failed{reason="SigningFailed"}`.**
   kube-apiserver validates the `keyType` of a projection against a closed
-  enum, and the signer supports all of its values. A failed CA reload keeps the
+  enum, and the signer supports all of its values, including the ML-DSA key
+  types of Kubernetes 1.38. A failed CA reload keeps the
   last good CA, so signing does not fail because of the reload.
 
 The signer exports all three as zero from the first scrape. They do not appear
