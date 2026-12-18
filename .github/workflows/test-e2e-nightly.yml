@@ -52,7 +52,15 @@ concurrency:
 
 jobs:
   test-e2e-nightly:
-    name: "test:e2e-full"
+    name: "test:e2e-full (Kubernetes ${{ matrix.kubernetes }})"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kubernetes: "1.37.0"
+            config: kind/kind-config.yaml
+          - kubernetes: "1.38.0"
+            config: kind/kind-config-mldsa.yaml
     runs-on: ubuntu-latest
     # Scheduled and manual runs always go ahead. A pull request runs only when
     # it carries the `run-nightly` label, so labelling a pull request anything
@@ -104,6 +112,8 @@ jobs:
         run: make check-e2e-partition
 
       - name: Running the full e2e suite
+        env:
+          KIND_CONFIG_E2E: ${{ matrix.config }}
         run: make test-e2e-nightly
 
       # make test-e2e tears the cluster down from an EXIT trap, so this is a
