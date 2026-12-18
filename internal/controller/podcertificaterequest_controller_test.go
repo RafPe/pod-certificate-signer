@@ -19,6 +19,7 @@ package controller
 import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
@@ -130,6 +131,39 @@ var _ = Describe("PodCertificateRequest Controller", func() {
 		})
 	})
 
+	Context("When the request carries an ML-DSA key", func() {
+		// Kubernetes 1.37 has no ML-DSA key type: kube-apiserver refuses the
+		// request at admission, so the signer never sees it. Kubernetes 1.38
+		// admits it, and the signer must then issue a leaf for that key.
+		It("is refused by a 1.37 API server and issued by one that admits it", func() {
+			key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+			Expect(err).NotTo(HaveOccurred())
+			stub, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{}, key)
+			Expect(err).NotTo(HaveOccurred())
+
+			pcr := newPodAndRequest("mldsa", testSignerName, nil, stub)
+			err = k8sClient.Create(ctx, pcr)
+			if err != nil {
+				Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected an Invalid error, got %v", err)
+				Expect(err.Error()).To(ContainSubstring("unknown public key type"))
+				return
+			}
+			DeferCleanup(func() {
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, pcr))).To(Succeed())
+			})
+
+			waitForCondition(pcr, certificatesv1.PodCertificateRequestConditionTypeIssued)
+			var got certificatesv1.PodCertificateRequest
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pcr), &got)).To(Succeed())
+			block, _ := pem.Decode([]byte(got.Status.CertificateChain))
+			Expect(block).NotTo(BeNil(), "certificate chain is not PEM")
+			leaf, err := x509.ParseCertificate(block.Bytes)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(key.PublicKey().Equal(leaf.PublicKey)).To(BeTrue(), "the leaf must carry the requested ML-DSA key")
+			Expect(leaf.KeyUsage).To(Equal(x509.KeyUsageDigitalSignature))
+		})
+	})
+
 	Context("When the request belongs to another signer", func() {
 		It("leaves the request untouched", func() {
 			pcr := createPodAndRequest("other-signer", foreignSignerName, nil)
@@ -175,6 +209,21 @@ var _ = Describe("PodCertificateRequest Controller", func() {
 func createPodAndRequest(suffix, signerName string, userAnnotations map[string]string) *certificatesv1.PodCertificateRequest {
 	GinkgoHelper()
 
+	pcr := newPodAndRequest(suffix, signerName, userAnnotations, newStubPKCS10Request())
+	Expect(k8sClient.Create(ctx, pcr)).To(Succeed())
+	DeferCleanup(func() {
+		Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, pcr))).To(Succeed())
+	})
+
+	return pcr
+}
+
+// newPodAndRequest creates a pod named after suffix and returns a
+// PodCertificateRequest for it that carries stub. The caller creates the
+// request.
+func newPodAndRequest(suffix, signerName string, userAnnotations map[string]string, stub []byte) *certificatesv1.PodCertificateRequest {
+	GinkgoHelper()
+
 	name := "pcr-" + suffix
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
@@ -201,15 +250,10 @@ func createPodAndRequest(suffix, signerName string, userAnnotations map[string]s
 			NodeName:                  "envtest-node",
 			NodeUID:                   "envtest-node-uid",
 			MaxExpirationSeconds:      &maxExpirationSeconds,
-			StubPKCS10Request:         newStubPKCS10Request(),
+			StubPKCS10Request:         stub,
 			UnverifiedUserAnnotations: userAnnotations,
 		},
 	}
-	Expect(k8sClient.Create(ctx, pcr)).To(Succeed())
-	DeferCleanup(func() {
-		Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, pcr))).To(Succeed())
-	})
-
 	return pcr
 }
 

@@ -35,6 +35,7 @@ when a change needs an ADR and how a maintainer reviews it.
 | [0006](0006-release-leader-lease-on-cancel.md) | Release the leader Lease on a voluntary shutdown | Accepted | 3.0.1 |
 | [0007](0007-issuance-audit-record.md) | Write a best-effort issuance audit record to stdout | Proposed | Not released |
 | [0008](0008-single-label-short-identity-forms.md) | Restrict the short identity forms now, and make namespace-bound identities the 4.0.0 default | Accepted | 3.2.1 |
+| [0009](0009-mldsa-leaf-keys.md) | Issue leaf certificates for ML-DSA public keys | Proposed | Not released |
 
 Next: read [CONTRIBUTING.md](../../CONTRIBUTING.md#when-an-adr-is-required) to
 find out when a change needs a new ADR.

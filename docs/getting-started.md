@@ -122,7 +122,7 @@ The example below includes both sources. Omit the `clusterTrustBundle` entry if 
     projected:
       sources:
       - podCertificate:
-          keyType: ED25519   # RSA3072, RSA4096, ECDSAP256, ECDSAP384, ECDSAP521, ED25519
+          keyType: ED25519   # RSA3072, RSA4096, ECDSAP256, ECDSAP384, ECDSAP521, ED25519; MLDSA44, MLDSA65, MLDSA87 need 1.38 (see configuration.md "Key types")
           signerName: example.org/signer   # must match the controller
           credentialBundlePath: credentialbundle.pem
       - clusterTrustBundle:
