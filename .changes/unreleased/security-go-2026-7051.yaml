@@ -1,0 +1,2 @@
+kind: Security
+body: Updated golang.org/x/net to v0.64.0 to fix excessive CPU use during IDNA processing (GO-2026-7051).
