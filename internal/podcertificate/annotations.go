@@ -587,11 +587,16 @@ func (r *annotationResolver) extKeyUsage(current []x509.ExtKeyUsage) ([]x509.Ext
 	if err != nil {
 		return nil, r.annotationError(AnnotationSuffixEKU, err)
 	}
+	if r.opts.X509SVIDProfile && !isX509SVIDExtKeyUsage(usages) {
+		return nil, r.annotationError(AnnotationSuffixEKU, errX509SVIDExtKeyUsage)
+	}
 	return usages, nil
 }
 
 // uris resolves the uris annotation, if present, and checks each URI against
-// the verified identities.
+// the verified identities. With the X.509-SVID profile, an absent annotation
+// gives the service-account SPIFFE ID, and a present value must be exactly one
+// SPIFFE ID with a path before it is compared with the verified identities.
 func (r *annotationResolver) uris() ([]*url.URL, error) {
 	value, source, ok, err := r.value(AnnotationSuffixURIs)
 	if err != nil {
@@ -599,12 +604,20 @@ func (r *annotationResolver) uris() ([]*url.URL, error) {
 	}
 	if !ok {
 		r.sources.URIs = SourceDefault
+		if r.opts.X509SVIDProfile {
+			return r.x509SVIDDefaultURI()
+		}
 		return nil, nil
 	}
 	r.sources.URIs = source
 	parsed, err := parseURIs(value)
 	if err != nil {
 		return nil, r.annotationError(AnnotationSuffixURIs, err)
+	}
+	if r.opts.X509SVIDProfile {
+		if err := checkX509SVIDURIs("the value", parsed); err != nil {
+			return nil, r.annotationError(AnnotationSuffixURIs, err)
+		}
 	}
 	literals := make([]string, 0, len(parsed))
 	for _, uri := range parsed {

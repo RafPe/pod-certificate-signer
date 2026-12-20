@@ -16,8 +16,9 @@ const (
 	SourcePod Source = "pod"
 	// SourceCSR is the SANs in the kubelet-generated PKCS#10 CSR.
 	SourceCSR Source = "csr"
-	// SourceDefault is the signer's own default, which for IPAddresses and
-	// URIs is an empty field.
+	// SourceDefault is the signer's own default. For IPAddresses it is an
+	// empty field. For URIs it is an empty field, or the service-account
+	// SPIFFE ID with Options.X509SVIDProfile.
 	SourceDefault Source = "default"
 )
 

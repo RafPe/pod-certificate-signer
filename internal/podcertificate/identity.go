@@ -253,6 +253,8 @@ func validateDNSNames(names []string) error {
 // A set TrustDomain must follow the SPIFFE trust domain grammar, and it
 // cannot be combined with AllowUnverifiedIdentities (ADR-0009).
 //
+// X509SVIDProfile cannot be combined with AllowUnverifiedIdentities (ADR-0010).
+//
 // With RequireNamespacedIdentities, Validate also refuses AllowUnverifiedIdentities,
 // and a cluster FQDN that ends in a "pod" or "svc" label (see
 // ClusterFQDNOverlapsShortForms).
@@ -270,6 +272,10 @@ func (o Options) Validate() error {
 			return errors.New("--trust-domain and --allow-unverified-identities cannot both be set: " +
 				"--allow-unverified-identities turns off the verified identity set whose SPIFFE IDs --trust-domain sets")
 		}
+	}
+	if o.X509SVIDProfile && o.AllowUnverifiedIdentities {
+		return errors.New("--x509-svid-profile and --allow-unverified-identities cannot both be on: " +
+			"--allow-unverified-identities turns off the verified identity set that limits the SPIFFE ID of the profile")
 	}
 	if o.RequireNamespacedIdentities && o.AllowUnverifiedIdentities {
 		return errors.New("--require-namespaced-identities and --allow-unverified-identities cannot both be on: " +
