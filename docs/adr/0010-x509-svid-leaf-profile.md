@@ -264,7 +264,8 @@ explicit values keeps them.
       is denied.
 - [x] Kind admission specs (Kubernetes 1.37, 2026-12-20): both policy examples
       judge dry-run pod creates, also for a projection without annotations.
-- [ ] Kind admission specs for the label and the account predicates apart: an
+- [x] Kind admission specs (Kubernetes 1.37, 2026-12-20) for the label and
+      the account predicates apart: an
       unlabeled namespace that lists the account, and a listed and an unlisted
       named account under the same label and list.
 
