@@ -67,11 +67,14 @@ func (id spiffeID) String() string {
 // trust domain is inherited from the cluster FQDN, else the literal trust
 // domain, because no placeholder expands to a separate trust domain.
 func (id spiffeID) placeholder(authority string) string {
-	name := "${pod.name}"
+	p := id
+	p.TrustDomain = authority
+	p.Namespace = "${pod.namespace}"
+	p.Name = "${pod.name}"
 	if id.Kind == spiffeKindServiceAccount {
-		name = "${pod.serviceAccountName}"
+		p.Name = "${pod.serviceAccountName}"
 	}
-	return "spiffe://" + authority + "/ns/${pod.namespace}/" + string(id.Kind) + "/" + name
+	return p.String()
 }
 
 // spiffeIDCandidates returns the SPIFFE IDs that the verified identity set

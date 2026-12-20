@@ -288,7 +288,17 @@ func (r *annotationResolver) checkIdentities(kind, field string, values []string
 		return nil
 	}
 	if !r.opts.RequireNamespacedIdentities {
-		return validateVerifiedIdentities(kind, values, r.verified)
+		if r.opts.TrustDomain == "" {
+			return validateVerifiedIdentities(kind, values, r.verified)
+		}
+		// --trust-domain cannot be combined with --allow-unverified-identities,
+		// so the denial does not advise that flag (ADR-0009).
+		for _, value := range values {
+			if _, ok := r.verified[value]; !ok {
+				return fmt.Errorf("%s %s is not derived from a verified pod identity; %s", kind, outcome.QuoteValue(value), r.trustDomainAdvice(field))
+			}
+		}
+		return nil
 	}
 	for _, value := range values {
 		if _, ok := r.verified[value]; ok {
@@ -383,6 +393,9 @@ func (r *annotationResolver) namespacedHint(field string) string {
 		}
 		return fmt.Sprintf("replace the value of %s with %s, or remove %s", field, joinShown(list), field)
 	case fieldURIs:
+		if len(list) == 0 {
+			return fmt.Sprintf("remove %s; the request names no pod and no service account, so it has no SPIFFE ID", field)
+		}
 		return fmt.Sprintf("replace the value of %s with %s", field, joinShown(list))
 	case fieldCSRDNS:
 		if len(list) == 0 {
@@ -395,6 +408,23 @@ func (r *annotationResolver) namespacedHint(field string) string {
 		}
 		return fmt.Sprintf("replace the value of %s with %s", field, joinShown(list))
 	}
+}
+
+// trustDomainAdvice is the advice of an ordinary-mode denial when
+// --trust-domain is set. For the uris field it proposes the SPIFFE IDs of the
+// request. It proposes ${...} placeholders only while interpolation is on.
+func (r *annotationResolver) trustDomainAdvice(field string) string {
+	if field == fieldURIs {
+		ids := r.namespacedSuggestions(fieldURIs)
+		if len(ids) == 0 {
+			return "the request names no pod and no service account, so it has no SPIFFE ID"
+		}
+		return "the SPIFFE IDs of this pod are " + joinShown(ids)
+	}
+	if r.opts.EnableInterpolation {
+		return "build it from ${...} interpolation of verified fields"
+	}
+	return "use a value derived from the pod name, the namespace or the service account"
 }
 
 // noValidDNSHint is the hint when no DNS name of the pod passes the DNS syntax
@@ -492,12 +522,18 @@ func truncateBytes(s string, limit int) string {
 var (
 	errUnverifiedIPSAN = errors.New("IP SANs are not derived from a verified pod identity and are denied; start the controller with --allow-unverified-identities to allow them")
 	errNamespacedIPSAN = errors.New("IP SANs are not derived from a verified pod identity and are denied; --require-namespaced-identities allows no IP SAN")
+	// errTrustDomainIPSAN does not advise --allow-unverified-identities,
+	// which cannot be combined with --trust-domain (ADR-0009).
+	errTrustDomainIPSAN = errors.New("IP SANs are not derived from a verified pod identity and are denied; a signer with --trust-domain set issues no IP SAN")
 )
 
 // ipSANDenial returns the IP SAN denial for the configured flags.
 func (r *annotationResolver) ipSANDenial() error {
-	if r.opts.RequireNamespacedIdentities {
+	switch {
+	case r.opts.RequireNamespacedIdentities:
 		return errNamespacedIPSAN
+	case r.opts.TrustDomain != "":
+		return errTrustDomainIPSAN
 	}
 	return errUnverifiedIPSAN
 }

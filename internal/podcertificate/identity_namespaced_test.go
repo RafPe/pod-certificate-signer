@@ -707,13 +707,22 @@ func TestShortIdentityNoticeNamesTheField(t *testing.T) {
 // testResolver builds the resolver that NewConfig builds for a request, with
 // RequireNamespacedIdentities on.
 func testResolver(podName, ns, sa string, interpolation bool) *annotationResolver {
+	return testResolverWith(podName, ns, sa, Options{RequireNamespacedIdentities: true, EnableInterpolation: interpolation})
+}
+
+// testResolverWith builds the resolver that NewConfig builds for a request
+// under opts, with the verified set of the effective trust domain.
+func testResolverWith(podName, ns, sa string, opts Options) *annotationResolver {
 	pcr, pod := dottedRequest(podName, ns, sa, nil)
-	opts := Options{RequireNamespacedIdentities: true, EnableInterpolation: interpolation, ClusterFQDN: DefaultClusterFQDN}
+	if opts.ClusterFQDN == "" {
+		opts.ClusterFQDN = DefaultClusterFQDN
+	}
+	td := opts.EffectiveTrustDomain()
 	return &annotationResolver{
 		pcr: pcr, pod: pod, csr: testCSR(nil), signerName: testSignerName,
-		vars: interpolationVars(pcr, DefaultClusterFQDN), opts: opts,
-		verified: verifiedIdentities(pcr, DefaultClusterFQDN, DefaultClusterFQDN, true),
-		short:    shortIdentities(pcr, DefaultClusterFQDN, DefaultClusterFQDN),
+		vars: interpolationVars(pcr, opts.ClusterFQDN), opts: opts,
+		verified: verifiedIdentities(pcr, opts.ClusterFQDN, td, opts.RequireNamespacedIdentities),
+		short:    shortIdentities(pcr, opts.ClusterFQDN, td),
 	}
 }
 

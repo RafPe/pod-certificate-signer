@@ -112,29 +112,30 @@ func TestTrustDomainKeepsDNSNamesAndClusterFQDNInterpolation(t *testing.T) {
 // mode on and off.
 func TestTrustDomainURIRequests(t *testing.T) {
 	cases := []struct {
-		uri   string
-		allow bool
+		uri  string
+		want string // the issued URI; empty means a denial
 	}{
-		{"spiffe://corp.example/ns/prod/sa/api", true},
-		{"spiffe://corp.example/ns/prod/pod/web", true},
-		{"spiffe://corp.example/ns/${pod.namespace}/sa/${pod.serviceAccountName}", true},
-		{"spiffe://cluster.local/ns/prod/sa/api", false},
-		{"spiffe://cluster.local/ns/prod/pod/web", false},
-		{"spiffe://${cluster.fqdn}/ns/${pod.namespace}/sa/${pod.serviceAccountName}", false},
-		{"spiffe://${cluster.fqdn}/ns/${pod.namespace}/pod/${pod.name}", false},
-		{"spiffe://corp.example/ns/other/sa/api", false},
+		{"spiffe://corp.example/ns/prod/sa/api", "spiffe://corp.example/ns/prod/sa/api"},
+		{"spiffe://corp.example/ns/prod/pod/web", "spiffe://corp.example/ns/prod/pod/web"},
+		{"spiffe://corp.example/ns/${pod.namespace}/sa/${pod.serviceAccountName}", "spiffe://corp.example/ns/prod/sa/api"},
+		{"spiffe://corp.example/ns/${pod.namespace}/pod/${pod.name}", "spiffe://corp.example/ns/prod/pod/web"},
+		{"spiffe://cluster.local/ns/prod/sa/api", ""},
+		{"spiffe://cluster.local/ns/prod/pod/web", ""},
+		{"spiffe://${cluster.fqdn}/ns/${pod.namespace}/sa/${pod.serviceAccountName}", ""},
+		{"spiffe://${cluster.fqdn}/ns/${pod.namespace}/pod/${pod.name}", ""},
+		{"spiffe://corp.example/ns/other/sa/api", ""},
 	}
 	for _, namespaced := range []bool{false, true} {
 		for _, tc := range cases {
 			t.Run(tc.uri, func(t *testing.T) {
 				opts := Options{TrustDomain: "corp.example", RequireNamespacedIdentities: namespaced}
 				config, err := buildConfig(t, pathRequest, "web", "prod", "api", "-uris", tc.uri, opts)
-				if tc.allow {
+				if tc.want != "" {
 					if err != nil {
 						t.Fatalf("namespaced=%v: NewConfig: %v", namespaced, err)
 					}
-					if len(config.URIs) != 1 || !strings.HasPrefix(config.URIs[0].String(), "spiffe://corp.example/") {
-						t.Errorf("namespaced=%v: URIs = %v", namespaced, config.URIs)
+					if len(config.URIs) != 1 || config.URIs[0].String() != tc.want {
+						t.Errorf("namespaced=%v: URIs = %v, want [%s]", namespaced, config.URIs, tc.want)
 					}
 					return
 				}
@@ -176,11 +177,26 @@ func TestTrustDomainNamespacedHints(t *testing.T) {
 	requireDenial(t, nil, err, "set the uris annotation to spiffe://corp.example/ns/prod/sa/api")
 
 	for _, interpolation := range []bool{true, false} {
-		r := testResolver("web", "prod", "api", interpolation)
-		r.opts.TrustDomain = "corp.example"
-		for _, s := range r.namespacedSuggestions(fieldURIs) {
-			if !strings.HasPrefix(s.resolved, "spiffe://corp.example/ns/prod/") || strings.Contains(s.shown, "cluster") {
-				t.Errorf("interpolation=%v: suggestion %+v, want the corp.example ID", interpolation, s)
+		opts := Options{TrustDomain: "corp.example", RequireNamespacedIdentities: true, EnableInterpolation: interpolation}
+		r := testResolverWith("web", "prod", "api", opts)
+		want := []suggestion{
+			{shown: "spiffe://corp.example/ns/prod/sa/api", resolved: "spiffe://corp.example/ns/prod/sa/api"},
+			{shown: "spiffe://corp.example/ns/prod/pod/web", resolved: "spiffe://corp.example/ns/prod/pod/web"},
+		}
+		if interpolation {
+			want[0].shown = "spiffe://corp.example/ns/${pod.namespace}/sa/${pod.serviceAccountName}"
+			want[1].shown = "spiffe://corp.example/ns/${pod.namespace}/pod/${pod.name}"
+		}
+		got := r.namespacedSuggestions(fieldURIs)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("interpolation=%v: suggestions = %+v, want %+v", interpolation, got, want)
+		}
+		// Each hint passes when the requester resubmits it.
+		for _, s := range got {
+			pcr, pod := dottedRequest("web", "prod", "api", map[string]string{testSignerName + "-uris": s.shown})
+			config, err := NewConfig(context.Background(), pcr, pod, testCSR(nil), opts)
+			if err != nil || len(config.URIs) != 1 || config.URIs[0].String() != s.resolved {
+				t.Errorf("interpolation=%v: resubmitted hint %q: URIs %v, error %v", interpolation, s.shown, config, err)
 			}
 		}
 	}
@@ -331,5 +347,86 @@ func TestDenialOfALongValueIsBounded(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// In ordinary mode with --trust-domain set, a denial does not advise
+// --allow-unverified-identities, which cannot be combined with it, and does
+// not advise ${...} placeholders while interpolation is off. A URI denial
+// proposes the SPIFFE IDs of the request.
+func TestTrustDomainOrdinaryDenialAdvice(t *testing.T) {
+	for _, interpolation := range []bool{true, false} {
+		opts := Options{TrustDomain: "corp.example", EnableInterpolation: interpolation}
+		cases := []struct {
+			key, value string
+			want       []string
+		}{
+			{"-uris", "spiffe://cluster.local/ns/prod/sa/api", nil},
+			{"-cn", "spiffe://cluster.local/ns/prod/sa/api", nil},
+			{"-san", "other.example", nil},
+			{"-ip-san", "10.0.0.1", []string{"--trust-domain"}},
+		}
+		for _, tc := range cases {
+			pcr, pod := dottedRequest("web", "prod", "api", map[string]string{testSignerName + tc.key: tc.value})
+			_, err := NewConfig(context.Background(), pcr, pod, testCSR(nil), opts)
+			if err == nil {
+				t.Fatalf("interpolation=%v %s: NewConfig() = nil, want a denial", interpolation, tc.key)
+			}
+			msg := err.Error()
+			if strings.Contains(msg, "--allow-unverified-identities") {
+				t.Errorf("interpolation=%v %s: denial %q advises --allow-unverified-identities", interpolation, tc.key, msg)
+			}
+			if !interpolation && strings.Contains(msg, "${") {
+				t.Errorf("interpolation=off %s: denial %q advises a placeholder", tc.key, msg)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(msg, w) {
+					t.Errorf("interpolation=%v %s: denial %q, want %q", interpolation, tc.key, msg, w)
+				}
+			}
+		}
+		pcr, pod := dottedRequest("web", "prod", "api", map[string]string{testSignerName + "-uris": "spiffe://cluster.local/ns/prod/sa/api"})
+		_, err := NewConfig(context.Background(), pcr, pod, testCSR(nil), opts)
+		want := "the SPIFFE IDs of this pod are spiffe://corp.example/ns/prod/sa/api or spiffe://corp.example/ns/prod/pod/web"
+		if interpolation {
+			want = "the SPIFFE IDs of this pod are spiffe://corp.example/ns/${pod.namespace}/sa/${pod.serviceAccountName} or spiffe://corp.example/ns/${pod.namespace}/pod/${pod.name}"
+		}
+		requireDenial(t, nil, err, want)
+	}
+
+	// Without --trust-domain, the ordinary denial is unchanged.
+	pcr, pod := dottedRequest("web", "prod", "api", map[string]string{testSignerName + "-uris": "spiffe://x/ns/prod/sa/api"})
+	_, err := NewConfig(context.Background(), pcr, pod, testCSR(nil), Options{EnableInterpolation: true})
+	requireDenial(t, nil, err, "build it from ${...} interpolation of verified fields, or start the controller with --allow-unverified-identities")
+}
+
+// The placeholder form of a candidate resolves to the candidate itself, so a
+// hint cannot drift from the ID that the set holds.
+func TestSPIFFEIDPlaceholderResolvesToTheCandidate(t *testing.T) {
+	pcr, _ := dottedRequest("api.prod", "prod", "api.v2", nil)
+	vars := interpolationVars(pcr, "cluster.local")
+	for _, td := range []string{"cluster.local", "corp.example"} {
+		authority := "${cluster.fqdn}"
+		if td != "cluster.local" {
+			authority = td
+		}
+		for _, c := range spiffeIDCandidates(pcr, td) {
+			got, err := interpolate(c.placeholder(authority), vars, true)
+			if err != nil || got != c.String() {
+				t.Errorf("placeholder %q resolves to %q, %v; want %q", c.placeholder(authority), got, err, c.String())
+			}
+		}
+	}
+}
+
+// A request without a pod name and a service account name has no SPIFFE ID,
+// so the strict uris hint does not end in an empty proposal.
+func TestNamespacedURIHintWithoutCandidates(t *testing.T) {
+	r := testResolver("web", "prod", "api", true)
+	r.pcr.Spec.PodName = ""
+	r.pcr.Spec.ServiceAccountName = ""
+	hint := r.namespacedHint(fieldURIs)
+	if strings.HasSuffix(strings.TrimSpace(hint), "with") || !strings.Contains(hint, "remove") {
+		t.Errorf("hint = %q, want it to tell the requester to remove the uris annotation", hint)
 	}
 }
