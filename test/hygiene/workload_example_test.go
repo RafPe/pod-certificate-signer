@@ -80,6 +80,14 @@ func TestX509SVIDWorkloadPodExampleIssues(t *testing.T) {
 			if len(request.userAnnotations) != 0 {
 				t.Errorf("%s sets userAnnotations %v, want none", path, request.userAnnotations)
 			}
+			// The pod metadata is the deprecated fallback source. A signer
+			// key there, even one equal to the default, would stand in for
+			// the default that the example shows.
+			for key := range doc.GetAnnotations() {
+				if strings.HasPrefix(key, request.signerName+"-") {
+					t.Errorf("%s sets the pod annotation %q, want no key of signer %s in the pod metadata", path, key, request.signerName)
+				}
+			}
 		}
 	}
 	for _, strict := range []bool{false, true} {
@@ -95,6 +103,11 @@ func TestX509SVIDWorkloadPodExampleIssues(t *testing.T) {
 			}
 			if !slices.Equal(config.ExtKeyUsage, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}) {
 				t.Errorf("strict=%v projection %d: ExtKeyUsage = %v, want client and server", strict, i, config.ExtKeyUsage)
+			}
+			// The signer, not an annotation in either source, sets both fields.
+			if config.Sources.URIs != podcertificate.SourceDefault || config.Sources.ExtKeyUsage != podcertificate.SourceDefault {
+				t.Errorf("strict=%v projection %d: sources of URIs and ExtKeyUsage = %q and %q, want %q for both",
+					strict, i, config.Sources.URIs, config.Sources.ExtKeyUsage, podcertificate.SourceDefault)
 			}
 		}
 	}
