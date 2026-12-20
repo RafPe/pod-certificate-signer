@@ -166,10 +166,11 @@ its peers need them.
 - [x] Flag tests and offline chart renders in `cmd/podcertificate-signer`.
 - [x] An envtest spec with a manager that runs with the profile and strict
       mode: one issued request without an annotation, and denied requests.
-- [ ] The Kind profile `x509-svid-profile` in `test/e2e`: a pod without an
-      identity annotation gets a leaf that go-spiffe 2.11.0
-      `x509svid.ParseAndVerify` and `openssl verify -purpose sslserver` and
-      `-purpose sslclient` accept, and a request for client only is denied.
+- [x] The Kind profile `x509-svid-profile` in `test/e2e` (Kubernetes 1.37,
+      2026-12-20): a pod without an identity annotation gets a leaf that
+      go-spiffe 2.11.0 `x509svid.ParseAndVerify` and `openssl verify -purpose
+      sslserver` and `-purpose sslclient` accept, and a request for client only
+      is denied.
 
 ## Alternatives Considered
 
