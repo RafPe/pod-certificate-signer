@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	certificatesv1 "k8s.io/api/certificates/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -150,5 +151,65 @@ func TestRecordedDenialKeepsTheRuleBeforeTheQuotedValue(t *testing.T) {
 				t.Errorf("condition is %d bytes, want the value quoted as a bounded excerpt", len(condition))
 			}
 		})
+	}
+}
+
+// A raw denial over the condition limit reaches recordOutcome uncut, so the
+// cap of the condition and the cap of the Event note both have work to do.
+// The input is that of the third review: 10,000 unknown placeholders.
+func TestRecordedDenialOverTheLimitIsCapped(t *testing.T) {
+	const signer = "example.org/signer"
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "prod"}}
+	req := &certificatesv1.PodCertificateRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "pcr", Namespace: "prod"},
+		Spec: certificatesv1.PodCertificateRequestSpec{
+			SignerName: signer, PodName: "web", ServiceAccountName: "api",
+			UnverifiedUserAnnotations: map[string]string{signer + "-uris": strings.Repeat("${中}", 10000)},
+		},
+	}
+	csr, _ := newStubCSR(t)
+	parsed, err := podcertificate.ParseCSR(csr)
+	if err != nil {
+		t.Fatalf("ParseCSR: %v", err)
+	}
+	_, err = podcertificate.NewConfig(context.Background(), req, pod, parsed, podcertificate.Options{EnableInterpolation: true})
+	if err == nil {
+		t.Fatal("NewConfig() = nil, want a denial")
+	}
+	raw := err.Error()
+	if len(raw) <= outcome.ConditionMessageMaxBytes {
+		t.Fatalf("raw denial is %d bytes, want more than %d so that both caps apply", len(raw), outcome.ConditionMessageMaxBytes)
+	}
+
+	r, rec, store, pcr := statusWriteFixture(t, interceptor.Funcs{}, interceptor.Funcs{})
+	if _, err := r.recordOutcome(context.Background(), pcr, outcome.Denied, outcome.InvalidUserConfig, raw); err != nil {
+		t.Fatalf("recordOutcome: %v", err)
+	}
+	stored := &certificatesv1.PodCertificateRequest{}
+	if err := store.Get(context.Background(), client.ObjectKeyFromObject(pcr), stored); err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	condition := stored.Status.Conditions[0].Message
+	if len(condition) > outcome.ConditionMessageMaxBytes || !utf8.ValidString(condition) {
+		t.Errorf("condition is %d bytes (valid UTF-8 %v), want at most %d", len(condition), utf8.ValidString(condition), outcome.ConditionMessageMaxBytes)
+	}
+	var event string
+	select {
+	case event = <-rec.Events:
+	default:
+		t.Fatal("no event recorded")
+	}
+	prefix := fmt.Sprintf("%s %s ", corev1.EventTypeWarning, outcome.InvalidUserConfig)
+	note, found := strings.CutPrefix(event, prefix)
+	if !found {
+		t.Fatalf("event %.200q does not start with %q", event, prefix)
+	}
+	if len(note) > outcome.EventNoteMaxBytes || !utf8.ValidString(note) {
+		t.Errorf("event note is %d bytes (valid UTF-8 %v), want at most %d", len(note), utf8.ValidString(note), outcome.EventNoteMaxBytes)
+	}
+	for name, text := range map[string]string{"condition": condition, "event note": note} {
+		if want := fmt.Sprintf("annotation %q: unknown interpolation variable(s)", signer+"-uris"); !strings.HasPrefix(text, want) {
+			t.Errorf("%s %.200q does not start with %q", name, text, want)
+		}
 	}
 }
