@@ -411,7 +411,8 @@ func validateFlags(f *flags) error {
 		return errors.New("the --trust-domain flag must not be empty; omit it to use the cluster FQDN")
 	}
 	if err := certOpts.Validate(); err != nil {
-		return fmt.Errorf("invalid certificate options (--cluster-fqdn, --trust-domain, --allow-unverified-identities, --require-namespaced-identities): %w", err)
+		return fmt.Errorf("invalid certificate options (--cluster-fqdn, --trust-domain, --allow-unverified-identities, "+
+			"--require-namespaced-identities): %w", err)
 	}
 	if certOpts.ClusterFQDNOverlapsShortForms() {
 		logStartWarning("the cluster FQDN ends in a \"pod\" or \"svc\" label, so the signer can issue the same "+
