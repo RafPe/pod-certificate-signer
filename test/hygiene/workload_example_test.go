@@ -58,9 +58,45 @@ func TestNamespacedWorkloadPodExampleIssues(t *testing.T) {
 	}
 }
 
+// exampleX509SVIDWorkloadPod is the example for a signer that runs with
+// --x509-svid-profile (ADR-0010). It has no identity annotation.
+const exampleX509SVIDWorkloadPod = "workload-pod-x509-svid.yaml"
+
+// TestX509SVIDWorkloadPodExampleIssues checks that the example sets no
+// identity annotation and issues with the profile, with strict mode on and
+// off, with one URI SAN: the service-account SPIFFE ID.
+func TestX509SVIDWorkloadPodExampleIssues(t *testing.T) {
+	path := filepath.Join("..", "..", "examples", exampleX509SVIDWorkloadPod)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) = %v", path, err)
+	}
+	for _, doc := range decodeDocuments(t, path, data) {
+		if doc.GetKind() != "Pod" {
+			continue
+		}
+		for _, request := range podCertificateRequests(t, path, doc) {
+			if len(request.userAnnotations) != 0 {
+				t.Errorf("%s sets userAnnotations %v, want none", path, request.userAnnotations)
+			}
+		}
+	}
+	for _, strict := range []bool{false, true} {
+		config := checkExampleIssues(t, exampleX509SVIDWorkloadPod, podcertificate.Options{
+			EnableInterpolation:         true,
+			RequireNamespacedIdentities: strict,
+			X509SVIDProfile:             true,
+		})
+		if len(config.URIs) != 1 || config.URIs[0].String() != "spiffe://cluster.local/ns/default/sa/default" {
+			t.Errorf("strict=%v: URIs = %v, want the service-account SPIFFE ID", strict, config.URIs)
+		}
+	}
+}
+
 // checkExampleIssues builds the certificate configuration of each podCertificate
 // source of the example file with opts, and fails when the signer would deny it.
-func checkExampleIssues(t *testing.T, file string, opts podcertificate.Options) {
+// It returns the configuration of the last source.
+func checkExampleIssues(t *testing.T, file string, opts podcertificate.Options) *podcertificate.Config {
 	t.Helper()
 	path := filepath.Join("..", "..", "examples", file)
 	data, err := os.ReadFile(path)
@@ -97,6 +133,7 @@ func checkExampleIssues(t *testing.T, file string, opts podcertificate.Options) 
 			"out from under this test", path)
 	}
 
+	var last *podcertificate.Config
 	for _, request := range requests {
 		t.Run(request.signerName, func(t *testing.T) {
 			pcr := &certificatesv1.PodCertificateRequest{
@@ -133,8 +170,13 @@ func checkExampleIssues(t *testing.T, file string, opts podcertificate.Options) 
 			if err := config.Validate(); err != nil {
 				t.Fatalf("%s resolves to an invalid certificate configuration: %v", path, err)
 			}
+			last = config
 		})
 	}
+	if last == nil {
+		t.FailNow()
+	}
+	return last
 }
 
 // certificateRequest is one podCertificate projected volume source of the
