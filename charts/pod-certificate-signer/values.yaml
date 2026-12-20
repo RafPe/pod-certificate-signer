@@ -101,16 +101,19 @@ signer:
   # spiffe://<trust_domain>/ns/<namespace>/sa/<service account> and
   # spiffe://<trust_domain>/ns/<namespace>/pod/<pod>. Without the key, the trust
   # domain is cluster_fqdn and the IDs stay as in earlier releases. The value
-  # changes no DNS name, not the default common name, not the DNS SAN admission
-  # policy and not the ${cluster.fqdn} placeholder. A workload that requests the
-  # old ID is denied at its next renewal: see "SPIFFE trust domain" in
-  # docs/configuration.md and docs/adr/0009-spiffe-trust-domain.md before you set
-  # it. Needs an image released after 3.2.1. The chart renders --trust-domain only when
-  # the key is set.
+  # changes no full DNS name, not the names without a suffix (the default common
+  # name and the short forms), not the DNS SAN admission policy and not the
+  # ${cluster.fqdn} placeholder. When the value differs from cluster_fqdn, a
+  # workload that requests the old ID is denied at its next renewal: see
+  # "SPIFFE trust domain" in docs/configuration.md and
+  # docs/adr/0009-spiffe-trust-domain.md before you set it. Needs an image
+  # released after 3.2.1. The chart renders --trust-domain only when the key is
+  # set.
   #
   # The key is not set here on purpose, so that Helm keeps an explicit null. A
-  # present value must be a string of 1 to 255 lowercase ASCII letters, digits,
-  # ".", "-" or "_" (no scheme, port or whitespace). Any other value, an empty
+  # present value must be a string of 1 to 255 bytes: labels of lowercase ASCII
+  # letters, digits, "-" or "_", separated by single dots, with no leading or
+  # trailing dot (no scheme, port or whitespace). Any other value, an empty
   # string or null included, fails the render. The chart does not render when
   # this key is set and allow_unverified_identities is true.
   # trust_domain: corp.example

@@ -27,10 +27,11 @@ admission policy. So the SPIFFE trust domain is tied to the cluster DNS suffix.
 This causes two problems:
 
 1. **Two default installs issue the same ID.** Most clusters use the DNS suffix
-   `cluster.local`. Pod `web` in namespace `pay`, with the service account
-   `api`, gets `spiffe://cluster.local/ns/pay/sa/api` in each cluster. A
-   verifier that trusts the CAs of both clusters cannot tell from the ID which
-   cluster issued it.
+   `cluster.local`. The signer issues a URI SAN only when a request asks for
+   it. Pod `web` in namespace `pay`, with the service account `api`, that
+   requests its service-account ID gets `spiffe://cluster.local/ns/pay/sa/api`
+   in each cluster. A verifier that trusts the CAs of both clusters cannot tell
+   from the ID which cluster issued it.
 2. **The operator cannot choose the trust domain.** A SPIFFE trust domain is an
    administrative choice of the operator (SPIFFE-ID §2.1). SPIRE, Istio and
    cert-manager csi-driver-spiffe each let the operator set it. To change it in
@@ -49,14 +50,22 @@ Add an optional flag `--trust-domain` and the Helm value `signer.trust_domain`.
   authority: `spiffe://<trust domain>/ns/<ns>/sa/<sa>` and
   `spiffe://<trust domain>/ns/<ns>/pod/<pod>`. The IDs with the cluster FQDN
   leave the set. The signer does not keep them as aliases.
-- **Unchanged.** The DNS names, the default common name, the short forms, the
-  DNS SAN admission policy, the strict-mode cluster FQDN check of ADR-0008 and
-  the meaning of `${cluster.fqdn}` keep the cluster FQDN.
-- **Validation.** The value follows the SPIFFE trust domain grammar: lowercase
-  ASCII letters, digits, `.`, `-` and `_`, 1 to 255 bytes. The controller and
-  the chart refuse an explicit empty value, a scheme, a port, a path,
-  whitespace and uppercase. The chart also refuses `null` and a value that is
-  not a string.
+- **Unchanged.** The full DNS names (`<pod>.<ns>.pod.<fqdn>`,
+  `<pod>.<ns>.svc.<fqdn>`), the DNS SAN admission policy, the strict-mode
+  cluster FQDN check of ADR-0008 and the meaning of `${cluster.fqdn}` keep the
+  cluster FQDN. The names without a suffix also stay as they are: the default
+  common name (the pod name) and the short forms (`<pod>`, `<pod>.<ns>`,
+  `<pod>.<ns>.pod`, `<pod>.<ns>.svc`, `<sa>.<ns>`).
+- **Validation.** The value uses the SPIFFE trust domain alphabet: lowercase
+  ASCII letters, digits, `.`, `-` and `_`, 1 to 255 bytes. The signer applies
+  a narrower rule than SPIFFE-ID §2.1: the value is one or more labels
+  separated by single dots, and no label is empty. So `corp.`, `.corp`,
+  `co..rp` and `.` are refused. SPIFFE allows these forms, but Go's x509
+  parser refuses a URI SAN host with an empty label when it parses the signed
+  certificate, so the signer could not issue an ID under them. Underscores and
+  the 255-byte limit stay. The controller and the chart refuse an explicit
+  empty value, a scheme, a port, a path, whitespace and uppercase. The chart
+  also refuses `null` and a value that is not a string.
 - **Conflict.** The controller does not start with `--trust-domain` and
   `--allow-unverified-identities` together. The chart does not render with
   `signer.trust_domain` and `signer.allow_unverified_identities: true`. With
@@ -74,7 +83,15 @@ Add an optional flag `--trust-domain` and the Helm value `signer.trust_domain`.
 - **Hints.** With interpolation on, a strict-mode hint for the `uris` field
   shows `spiffe://${cluster.fqdn}/ns/${pod.namespace}/...` when the trust domain
   is unset, and `spiffe://<trust domain>/ns/${pod.namespace}/...` when it is
-  set. With interpolation off, the hint shows the resolved ID.
+  set. With interpolation off, the hint shows the resolved ID. With the trust
+  domain set and strict mode off, a denial lists the SPIFFE IDs of the request
+  for the `uris` field. No denial advises `--allow-unverified-identities`
+  while the trust domain is set.
+- **Message size.** A denial quotes at most 256 bytes of a requested value,
+  with its full length. The controller caps every condition message at the
+  32,768-byte API limit (`outcome.ConditionMessage`) and every event note at
+  1,024 bytes (`outcome.EventNote`), so a long value cannot make the status
+  write of a terminal denial fail.
 - **No new placeholder.** This change adds no interpolation variable. A
   workload that must name the trust domain in an explicit `uris` value writes it
   as a literal. A placeholder such as `${spiffe.trustDomain}`, or a whole-ID
@@ -93,12 +110,13 @@ The flag is opt-in, so the change is a feature (`release/minor`).
 * Good: a default install issues the same certificates as before in the
   identity fields.
 * Good: the profile of the next step reuses the same service-account ID.
-* Bad: when the operator sets the flag, a workload that requests the old URI is
-  denied at its next renewal. This includes a literal
+* Bad: when the operator sets the flag to a value other than the cluster FQDN,
+  the authority of the IDs changes. Then a workload that requests the old URI
+  is denied at its next renewal. This includes a literal
   `spiffe://<cluster fqdn>/...` and a value built with
   `spiffe://${cluster.fqdn}/...`. A requested common name that equals an old ID
   is also denied. The certificate that the workload holds stays valid until it
-  expires.
+  expires. A flag value equal to the cluster FQDN changes no ID.
 * Bad: during a change of the trust domain, a verifier must accept both the old
   and the new ID, with the matching trust bundle for each trust domain, until
   the last certificate with the old ID expires.
@@ -107,29 +125,57 @@ The flag is opt-in, so the change is a feature (`release/minor`).
   independent clusters different trust domains and different CAs.
 * Neutral: the trust domain changes no CA, no key and no ClusterTrustBundle.
   A verifier binds the trust domain to the CA of this signer itself.
+* Bad: a CA with URI name constraints (`permittedURIDomains`) that do not
+  cover the new trust domain still signs the leaf, but a verifier that checks
+  the chain refuses it. A change of the trust domain can need a new CA.
 
 ## Migration
 
-1. Find every workload that requests a SPIFFE ID: the `uris` value, a `cn`
+1. **Check the CA.** Read the name constraints of the signing CA and of every
+   CA above it. A `permittedURIDomains` entry that does not cover the new trust
+   domain, or an `excludedURIDomains` entry that covers it, makes verifiers
+   refuse the new leaves. The signer does not check this. Change the CA first,
+   or use a second signer release with a CA whose constraints allow the new
+   trust domain.
+2. **Find every workload that requests a SPIFFE ID:** the `uris` value, a `cn`
    value that equals a SPIFFE ID, literal values and values with
    `${cluster.fqdn}`, in `spec.unverifiedUserAnnotations` and in the deprecated
    pod annotations.
-2. Configure each verifier to accept the old and the new ID, each with the trust
-   bundle of its trust domain. Both trust domains map to the CA of this signer.
-3. Change the workloads and the signer together. A workload that requests the
-   new ID from a signer without the flag is denied. A workload that requests the
-   old ID from a signer with the flag is denied. Use a second signer release
-   (a separate signer name and CA) for a staged move when the two changes cannot
-   happen at the same time.
-4. Set `signer.trust_domain` and roll out the controller. Check each replica.
-5. Wait until each workload renews its certificate. The default lifetime is 24
-   hours, bounded by the `maxExpirationSeconds` of the request.
-6. Remove the old ID from the verifiers after the last certificate with the old
-   ID has expired.
+3. **Check for shared old IDs.** If two clusters, or two signers, already
+   issue the same old ID (for example both use `cluster.local`), a verifier
+   that accepts that ID during the move accepts both issuers. The move to
+   distinct trust domains does not separate them until the old ID is removed.
+   Limit the old ID to the issuer that owns it, or plan a short overlap.
+4. **Map each full ID to its issuer.** For each verifier, write down each
+   old and new full ID, the trust domain, and the CA and trust bundle that may
+   issue it. With one signer release, both trust domains map to the CA of this
+   signer. With a second signer release, each trust domain maps to its own CA
+   and its own ClusterTrustBundle, and the workloads need the new signer name
+   in their projected volumes.
+5. **Configure each verifier** to accept the old and the new ID with the
+   bundle of its issuer. Authorize the full IDs, not only the trust domain.
+6. **Change the workloads and the signer together.** A workload that requests
+   the new ID from a signer without the flag is denied. A workload that
+   requests the old ID from a signer with the flag is denied. Use a second
+   signer release for a staged move when the two changes cannot happen at the
+   same time.
+7. **Run a canary in both directions.** Before the full rollout, move one
+   client and one server workload. Check that the new client connects to an old
+   server and that an old client connects to the new server, with mutual TLS
+   when the workloads use it.
+8. **Roll out.** Set `signer.trust_domain` and roll out the controller. Check
+   each replica.
+9. **Wait for renewal.** The default lifetime is 24 hours, bounded by the
+   `maxExpirationSeconds` of the request. Watch for Denied conditions.
+10. **Remove the old ID** from the verifiers after the last certificate with
+    the old ID has expired.
 
 **Rollback.** Remove `signer.trust_domain` and restore the old workload values
 together. Keep both IDs in the verifiers until the last certificate with the new
-ID has expired.
+ID has expired. A request that was denied during the move stays denied: a
+Denied condition is terminal. Reissue it: find the pods with a denied request
+for this signer and recreate them (for example with a rollout restart), so
+that the kubelet creates new requests under the restored configuration.
 
 ## Implementation Plan
 
@@ -141,6 +187,9 @@ ID has expired.
   `Options.EffectiveTrustDomain` returns the trust domain or the cluster FQDN.
 * `internal/podcertificate/annotations.go`: the strict-mode `uris` hint uses the
   candidates.
+* `internal/outcome/message.go`: `ConditionMessage`, `EventNote` and
+  `QuoteValue` bound the denial text; `recordOutcome` in
+  `internal/controller/status.go` applies the caps.
 * `cmd/podcertificate-signer/main.go`: the flag and the refusal of an explicit
   empty value.
 * The chart: `signer.trust_domain` as a commented key in `values.yaml`, the
@@ -154,6 +203,10 @@ ID has expired.
       and `${cluster.fqdn}` URI are denied, a common name equal to an ID, strict
       mode on and off, hints, dotted names, the grammar and the conflict.
 - [x] Flag tests and offline chart renders in `cmd/podcertificate-signer`.
+- [x] A signing test in `internal/authority` for each accepted trust domain
+      form, and validation tests that refuse empty labels.
+- [x] Denial size: a unit test, a condition validation test and an envtest
+      spec with a requested URI over the 32,768-byte condition limit.
 - [x] An envtest spec with a second manager that runs with a trust domain.
 - [x] The Kind profile `custom-trust-domain` in `test/e2e` (Kubernetes 1.37, 2026-12-20).
 

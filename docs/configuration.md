@@ -343,18 +343,24 @@ SPIFFE IDs in the verified identity set. It is unset by default.
 | --- | --- | --- |
 | Service-account ID | `spiffe://<fqdn>/ns/<ns>/sa/<sa>` | `spiffe://corp.example/ns/<ns>/sa/<sa>` |
 | Pod ID | `spiffe://<fqdn>/ns/<ns>/pod/<pod>` | `spiffe://corp.example/ns/<ns>/pod/<pod>` |
-| IDs with `<fqdn>` | in the set | not in the set: denied |
-| DNS names, default common name, short forms | under `<fqdn>` | under `<fqdn>`, unchanged |
+| IDs with `<fqdn>` | in the set | not in the set: denied, when `corp.example` differs from `<fqdn>` |
+| Full DNS names (`<pod>.<ns>.pod.<fqdn>`, `<pod>.<ns>.svc.<fqdn>`) | under `<fqdn>` | under `<fqdn>`, unchanged |
+| Default common name (the pod name) and short forms (`<pod>`, `<pod>.<ns>`, `<pod>.<ns>.pod`, `<pod>.<ns>.svc`, `<sa>.<ns>`) | no suffix | no suffix, unchanged |
 | `${cluster.fqdn}` | `<fqdn>` | `<fqdn>`, unchanged |
 | DNS SAN admission policy | `signer.cluster_fqdn` | `signer.cluster_fqdn`, unchanged |
 
 `<fqdn>` is the effective `--cluster-fqdn`, including a custom value. An install
 without the flag issues the same identity fields as before. The signer issues a
-URI SAN only when the request asks for it in `uris`. The flag adds no URI.
+URI SAN only when the request asks for it in `uris`. The flag adds no URI. A
+flag value equal to `<fqdn>` changes no ID.
 
-- **Validation.** The value is a SPIFFE trust domain: lowercase ASCII letters,
-  digits, `.`, `-` and `_`, 1 to 255 bytes. The controller does not start with
-  an explicit empty value (`--trust-domain=`), a scheme, a port, a path,
+- **Validation.** The value uses the SPIFFE trust domain alphabet: lowercase
+  ASCII letters, digits, `.`, `-` and `_`, 1 to 255 bytes. The signer applies
+  a narrower rule than SPIFFE: the value is one or more labels separated by
+  single dots, and no label is empty. So `corp.`, `.corp`, `co..rp` and `.` are
+  refused, because Go's x509 parser refuses a URI SAN host with an empty label
+  and the signer could not issue the ID. The controller does not start with an
+  explicit empty value (`--trust-domain=`), a scheme, a port, a path,
   whitespace or uppercase. The chart applies the same rule to a present
   `signer.trust_domain` and also refuses `null` and a value that is not a
   string. `values.yaml` does not set the key. The chart renders
@@ -363,30 +369,50 @@ URI SAN only when the request asks for it in `uris`. The flag adds no URI.
   compared with the new IDs. A pod or service-account name with dots fills one
   path segment: pod `api.prod` gets `spiffe://<td>/ns/<ns>/pod/api.prod`.
 - **Hints.** With `--require-namespaced-identities`, a denial for the `uris`
-  field proposes the new IDs. With interpolation on, the hint holds the trust
-  domain as a literal in front of the placeholders.
+  field proposes the new IDs. Without it, a `uris` denial lists the SPIFFE IDs
+  of the request. With interpolation on, a hint holds the trust domain as a
+  literal in front of the placeholders. No denial advises
+  `--allow-unverified-identities` while the flag is set.
 - **Not supported.** `--allow-unverified-identities` together with the flag
   (see [Flag combinations and start checks](#flag-combinations-and-start-checks)).
   The flag needs an image released after 3.2.1. An older image exits on the
   unknown flag.
 
-**Migration.** When you set the flag on an install that already issues SPIFFE
-IDs, a workload that requests the old ID is denied at its next renewal. This
-includes `spiffe://${cluster.fqdn}/...` values and a `cn` equal to an old ID.
-Its current certificate stays valid until it expires. Before you set the flag:
+**Migration.** When you set the flag to a value other than `<fqdn>` on an
+install that already issues SPIFFE IDs, a workload that requests the old ID is
+denied at its next renewal. This includes `spiffe://${cluster.fqdn}/...` values
+and a `cn` equal to an old ID. Its current certificate stays valid until it
+expires. Before you set the flag:
 
-1. Find the workloads that request a SPIFFE ID in `uris` or `cn`.
-2. Configure each verifier to accept both the old and the new ID, each with the
-   trust bundle of its trust domain.
-3. Change the workload values and the signer together, or move the workloads
+1. Check the name constraints of the signing CA and of every CA above it. A
+   `permittedURIDomains` entry that does not cover the new trust domain makes
+   verifiers refuse the new leaves, although the signer signs them. Change the
+   CA first, or use a second signer release with a suitable CA.
+2. Find the workloads that request a SPIFFE ID in `uris` or `cn`.
+3. Check whether another cluster or signer issues the same old ID, for example
+   a second install with `cluster.local`. A verifier that accepts that ID
+   during the move accepts both issuers.
+4. Map each old and new full ID to the CA and the trust bundle that may issue
+   it. With a second signer release, each trust domain has its own CA and its
+   own ClusterTrustBundle.
+5. Configure each verifier to accept both full IDs, each with the bundle of
+   its issuer.
+6. Change the workload values and the signer together, or move the workloads
    to a second signer release.
-4. Remove the old ID from the verifiers after the last certificate with the old
+7. Move one client and one server first. Check that the new client connects
+   to an old server and an old client to the new server.
+8. Remove the old ID from the verifiers after the last certificate with the old
    ID has expired.
 
+**Rollback.** Remove `signer.trust_domain` and restore the old workload values
+together. Keep both IDs in the verifiers until the last certificate with the new
+ID has expired. A Denied condition is terminal: recreate the pods whose
+requests were denied, so that the kubelet creates new requests.
+
 Give independent clusters different trust domains and different CAs. Two
-clusters with the same trust domain issue the same IDs.
-[ADR-0009](adr/0009-spiffe-trust-domain.md) records the decision and the
-alternatives.
+clusters with the same trust domain issue the same IDs when their workloads
+request them. [ADR-0009](adr/0009-spiffe-trust-domain.md) records the decision
+and the alternatives.
 
 ### Limits of the comparison
 
@@ -623,9 +649,10 @@ The controller does these validations by default:
    `--cluster-fqdn` must not be empty. Otherwise the controller does not start.
 2. **Cluster FQDN valid.** `--cluster-fqdn` must be a DNS-1123 subdomain. An
    invalid value stops controller startup.
-   **Trust domain valid.** A given `--trust-domain` must be a SPIFFE trust
-   domain of 1 to 255 bytes (lowercase ASCII letters, digits, `.`, `-`, `_`).
-   An empty or invalid value stops controller startup.
+   **Trust domain valid.** A given `--trust-domain` must be 1 to 255 bytes of
+   labels of lowercase ASCII letters, digits, `-` and `_`, separated by single
+   dots, with no empty label. An empty or invalid value stops controller
+   startup.
 3. **CA files present.** The mounted CA certificate and key files must exist and
    load.
 4. **CA valid.** The certificate must be a CA certificate with the `certSign`

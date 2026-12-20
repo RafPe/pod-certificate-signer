@@ -81,6 +81,7 @@ See [docs/architecture.md](./docs/architecture.md) for the full C4 model (system
 - **Native API, no sidecars:** the controller signs the built-in `PodCertificateRequest`. You do not inject anything into workloads.
 - **Per-workload certificates:** set CN, SANs, IP SANs, URIs, EKU, duration and refresh with `userAnnotations` on the projected volume. The kubelet copies them into `spec.unverifiedUserAnnotations` of the `PodCertificateRequest`.
 - **Secure identity by default:** a pod can get a certificate only for its own verified identity. `${...}` interpolation inserts per-pod values.
+- **SPIFFE trust domain (opt-in):** `--trust-domain` (Helm `signer.trust_domain`) sets the authority of the service-account and pod SPIFFE IDs apart from the cluster DNS suffix. See [SPIFFE trust domain](./docs/configuration.md#spiffe-trust-domain).
 - **Preventive admission checks:** the chart can install optional `ValidatingAdmissionPolicy` resources. You enable each one separately. They can reject malformed explicit DNS SANs before the kube-apiserver stores the pod.
 - **CA hot-reload:** the controller reloads the CA certificate and key from disk when they change. You can rotate the CA without a restart.
 - **Trust distribution:** the controller publishes the current and previous CAs as a `ClusterTrustBundle` that workloads mount.
