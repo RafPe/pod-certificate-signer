@@ -219,3 +219,87 @@ func TestRecordedDenialOverTheLimitIsCapped(t *testing.T) {
 		}
 	}
 }
+
+// A profile denial of an oversized uris value that recordOutcome stores and
+// announces names the annotation and the rule before the quoted URI, and the
+// stored condition and the Event note each hold one bounded copy of it.
+func TestRecordedProfileDenialKeepsTheRuleBeforeTheQuotedURI(t *testing.T) {
+	const signer = "example.org/signer"
+	long := "spiffe://a/" + strings.Repeat("x", 33000)
+	cases := []struct {
+		name, value, quoted string
+		rule                []string
+	}{
+		{"repeated long URI", "spiffe://a/x," + long + "," + long, long,
+			[]string{"--x509-svid-profile allows exactly one URI SAN, and the value repeats a URI"}},
+		{"long URI with a bad escape", long + "%zz", long + "%zz",
+			[]string{"invalid URI", "invalid URL escape"}},
+		{"long invalid path segment", "spiffe://a/" + strings.Repeat("x", 1500) + "!", "spiffe://a/" + strings.Repeat("x", 1500) + "!",
+			[]string{"--x509-svid-profile allows only a SPIFFE ID with a path", "a path segment is empty, a dot segment"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "prod"}}
+			req := &certificatesv1.PodCertificateRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: "pcr", Namespace: "prod"},
+				Spec: certificatesv1.PodCertificateRequestSpec{
+					SignerName: signer, PodName: "web", ServiceAccountName: "api",
+					UnverifiedUserAnnotations: map[string]string{signer + "-uris": tc.value},
+				},
+			}
+			csr, _ := newStubCSR(t)
+			parsed, err := podcertificate.ParseCSR(csr)
+			if err != nil {
+				t.Fatalf("ParseCSR: %v", err)
+			}
+			_, err = podcertificate.NewConfig(context.Background(), req, pod, parsed, podcertificate.Options{X509SVIDProfile: true})
+			if err == nil {
+				t.Fatal("NewConfig() = nil, want a denial")
+			}
+
+			r, rec, store, pcr := statusWriteFixture(t, interceptor.Funcs{}, interceptor.Funcs{})
+			if _, err := r.recordOutcome(context.Background(), pcr, outcome.Denied, outcome.InvalidUserConfig, err.Error()); err != nil {
+				t.Fatalf("recordOutcome: %v", err)
+			}
+			stored := &certificatesv1.PodCertificateRequest{}
+			if err := store.Get(context.Background(), client.ObjectKeyFromObject(pcr), stored); err != nil {
+				t.Fatalf("get: %v", err)
+			}
+			condition := stored.Status.Conditions[0].Message
+			var event string
+			select {
+			case event = <-rec.Events:
+			default:
+				t.Fatal("no event recorded")
+			}
+
+			head := strconv.Quote(tc.quoted)[:24]
+			key := fmt.Sprintf("annotation %q", signer+"-uris")
+			length := fmt.Sprintf("(%d bytes)", len(tc.quoted))
+			for name, text := range map[string]string{"condition": condition, "event": event} {
+				data := strings.Index(text, head)
+				if data < 0 {
+					t.Errorf("%s %q does not quote the URI", name, text)
+					continue
+				}
+				for _, want := range append([]string{key}, tc.rule...) {
+					if i := strings.Index(text, want); i < 0 || i > data {
+						t.Errorf("%s does not name %q before the quoted URI:\n%s", name, want, text)
+					}
+				}
+				if n := strings.Count(text, head); n != 1 {
+					t.Errorf("%s quotes the URI %d times:\n%.2000s", name, n, text)
+				}
+				if !strings.Contains(text, length) {
+					t.Errorf("%s does not give the length of the URI, %s:\n%s", name, length, text)
+				}
+			}
+			if len(condition) > 2048 {
+				t.Errorf("condition is %d bytes, want the URI quoted as a bounded excerpt", len(condition))
+			}
+			if len(event) > outcome.EventNoteMaxBytes {
+				t.Errorf("event note is %d bytes, want at most %d", len(event), outcome.EventNoteMaxBytes)
+			}
+		})
+	}
+}

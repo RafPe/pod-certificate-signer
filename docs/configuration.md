@@ -479,8 +479,13 @@ workload needs no identity annotation.
 - **Denials.** The request gets a `Denied` condition with reason
   `InvalidUnverifiedUserAnnotations`. The message names the annotation and the
   rule, for example `annotation "example.org/signer-eku": --x509-svid-profile
-  requires the extended key usages client and server`. The profile quotes at
-  most 256 bytes of a requested value.
+  requires the extended key usages client and server`. A `uris` denial names
+  the rule and the cause before it quotes the URI, for example
+  `... in the URI SAN, and the value holds a URI that is not one (it has a
+  fragment): "<URI>"`. A quoted URI and a quoted component in the cause, such
+  as a path segment or a trust domain, each hold at most 256 bytes of escaped
+  text, followed by the full length when they are cut. A malformed URI keeps
+  the parser cause, for example `invalid URI (invalid URL escape "%zz")`.
 - **`eku` value.** The tokens of the value must be `client` and `server`, in
   any order. A repeated token counts once, so `server,client,client` is
   accepted and `server,server` is denied.

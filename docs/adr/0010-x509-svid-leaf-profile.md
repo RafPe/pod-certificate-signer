@@ -74,8 +74,12 @@ leaf:
 - **Denied `uris` values.** Two or more URIs, the same URI two times, a token
   with a fragment delimiter `#` (also an empty fragment, which the URL parser
   drops), and a URI that is not a SPIFFE ID with a path. The denial message
-  names the annotation and the rule, and quotes at most 256 bytes of a
-  requested value, so the `Denied` condition stays within the API limit.
+  follows the form of ADR-0009: it names the annotation, the rule and the
+  cause before it quotes the URI. The quoted URI and each quoted component of
+  the cause (a path segment, a trust domain) hold at most 256 bytes of escaped
+  text, followed by the full length when they are cut, so the `Denied`
+  condition and the Event note keep the rule. A malformed URI keeps the
+  `url.Error` cause without its copy of the input.
 - **Extended key usage.** The default is `clientAuth` and `serverAuth`. An `eku`
   value whose tokens are not both `client` and `server` is denied, with a
   message that names the annotation. The order does not matter, and a repeated

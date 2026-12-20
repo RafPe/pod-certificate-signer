@@ -3,6 +3,7 @@ package podcertificate
 import (
 	"context"
 	"crypto/x509"
+	"fmt"
 	"net/url"
 	"reflect"
 	"strings"
@@ -168,26 +169,33 @@ func TestX509SVIDProfileAcceptsOneCandidate(t *testing.T) {
 	}
 }
 
+// notOne is the start of the profile denial for a URI that is not a SPIFFE ID
+// with a path. The cause in parentheses and then the quoted URI follow it.
+const notOne = "--x509-svid-profile allows only a SPIFFE ID with a path (spiffe://<trust domain>/<path>) in the URI SAN, " +
+	"and the value holds a URI that is not one "
+
 // The profile denies a uris value that is not exactly one SPIFFE ID with a
-// path. The denial names the annotation and the rule.
+// path. The denial names the annotation, the rule and the cause before it
+// quotes the URI, as the other denials do (ADR-0009).
 func TestX509SVIDProfileDeniesURIValues(t *testing.T) {
 	key := testSignerName + "-uris"
 	for _, tc := range []struct{ name, value, reason string }{
 		{"two URIs", "spiffe://cluster.local/ns/prod/sa/api,spiffe://cluster.local/ns/prod/pod/web",
 			"--x509-svid-profile allows exactly one URI SAN, and the value has 2"},
 		{"repeated URI", "spiffe://cluster.local/ns/prod/sa/api,spiffe://cluster.local/ns/prod/sa/api",
-			`--x509-svid-profile allows exactly one URI SAN, and the value repeats "spiffe://cluster.local/ns/prod/sa/api"`},
+			`--x509-svid-profile allows exactly one URI SAN, and the value repeats a URI: "spiffe://cluster.local/ns/prod/sa/api"`},
 		{"https URI", "https://web.prod.svc.cluster.local/",
-			`--x509-svid-profile allows only a SPIFFE ID with a path`},
-		{"root SPIFFE ID", "spiffe://cluster.local", "--x509-svid-profile allows only a SPIFFE ID with a path"},
-		{"root SPIFFE ID with slash", "spiffe://cluster.local/", "--x509-svid-profile allows only a SPIFFE ID with a path"},
-		{"query", "spiffe://cluster.local/ns/prod/sa/api?x=1", "--x509-svid-profile allows only a SPIFFE ID with a path"},
-		{"fragment", "spiffe://cluster.local/ns/prod/sa/api#x", "--x509-svid-profile allows only a SPIFFE ID with a path"},
-		{"port", "spiffe://cluster.local:443/ns/prod/sa/api", "--x509-svid-profile allows only a SPIFFE ID with a path"},
-		{"user info", "spiffe://u@cluster.local/ns/prod/sa/api", "--x509-svid-profile allows only a SPIFFE ID with a path"},
-		{"empty segment", "spiffe://cluster.local/ns//sa/api", "--x509-svid-profile allows only a SPIFFE ID with a path"},
-		{"dot segment", "spiffe://cluster.local/ns/prod/sa/./api", "--x509-svid-profile allows only a SPIFFE ID with a path"},
-		{"percent escape", "spiffe://cluster.local/ns/prod/sa/a%2Fb", "--x509-svid-profile allows only a SPIFFE ID with a path"},
+			notOne + `(the scheme is not spiffe): "https://web.prod.svc.cluster.local/"`},
+		{"root SPIFFE ID", "spiffe://cluster.local", notOne + `(it has no path): "spiffe://cluster.local"`},
+		{"root SPIFFE ID with slash", "spiffe://cluster.local/", notOne + `(it has no path): "spiffe://cluster.local/"`},
+		{"query", "spiffe://cluster.local/ns/prod/sa/api?x=1", notOne + `(it has a query): "spiffe://cluster.local/ns/prod/sa/api?x=1"`},
+		{"fragment", "spiffe://cluster.local/ns/prod/sa/api#x", notOne + `(it has a fragment): "spiffe://cluster.local/ns/prod/sa/api#x"`},
+		{"port", "spiffe://cluster.local:443/ns/prod/sa/api", notOne + `(the trust domain must be labels of`},
+		{"user info", "spiffe://u@cluster.local/ns/prod/sa/api", notOne + `(it has user information): "spiffe://u@cluster.local/ns/prod/sa/api"`},
+		{"empty segment", "spiffe://cluster.local/ns//sa/api", notOne + `(a path segment is empty, a dot segment, or holds a character other than letters, digits, '.', '-' and '_': ""): "spiffe://cluster.local/ns//sa/api"`},
+		{"dot segment", "spiffe://cluster.local/ns/prod/sa/./api", notOne + `(a path segment is empty, a dot segment, or holds a character other than letters, digits, '.', '-' and '_': "."): "spiffe://cluster.local/ns/prod/sa/./api"`},
+		{"percent escape", "spiffe://cluster.local/ns/prod/sa/a%2Fb", notOne + `(a path segment is empty, a dot segment, or holds a character other than letters, digits, '.', '-' and '_': "a%2Fb"): "spiffe://cluster.local/ns/prod/sa/a%2Fb"`},
+		{"malformed escape", "spiffe://cluster.local/ns/prod/sa/a%zz", `invalid URI (invalid URL escape "%zz"): "spiffe://cluster.local/ns/prod/sa/a%zz"`},
 		{"another account", "spiffe://cluster.local/ns/prod/sa/other", "is not derived from a verified pod identity"},
 	} {
 		for _, strict := range strictModes {
@@ -361,8 +369,7 @@ func TestX509SVIDProfileDeniesEmptyFragment(t *testing.T) {
 		opts := Options{TrustDomain: "corp.example", RequireNamespacedIdentities: strict}
 		for _, value := range []string{"spiffe://corp.example/ns/prod/sa/api#", " spiffe://corp.example/ns/prod/sa/api# "} {
 			config, err := profileRequest(t, "web", "api", map[string]string{"-uris": value}, opts)
-			requireDenial(t, config, err, `annotation "`+testSignerName+`-uris": --x509-svid-profile allows only a SPIFFE ID with a path`)
-			requireDenial(t, config, err, "fragment")
+			requireDenial(t, config, err, `annotation "`+testSignerName+`-uris": `+notOne+`(it has a fragment): "spiffe://corp.example/ns/prod/sa/api#"`)
 		}
 		pcr, pod := dottedRequest("web", "prod", "api", map[string]string{testSignerName + "-uris": "spiffe://corp.example/ns/prod/sa/api#"})
 		config, err := NewConfig(context.Background(), pcr, pod, testCSR(nil), opts)
@@ -462,6 +469,41 @@ func TestFinalChecksProfileBeforeStrictSAN(t *testing.T) {
 func TestX509SVIDProfileDeniesInvalidGeneratedID(t *testing.T) {
 	for _, strict := range strictModes {
 		config, err := profileRequest(t, strings.Repeat("a", 64), "api.%2F", nil, Options{RequireNamespacedIdentities: strict})
-		requireDenial(t, config, err, "--x509-svid-profile allows only a SPIFFE ID with a path (spiffe://<trust domain>/<path>) in the URI SAN, and the certificate holds")
+		requireDenial(t, config, err, "--x509-svid-profile allows only a SPIFFE ID with a path (spiffe://<trust domain>/<path>) in the URI SAN, "+
+			`and the certificate holds a URI that is not one (a path segment is empty, a dot segment, or holds a character other than letters, digits, '.', '-' and '_': "api.%2F"): "spiffe://`)
+	}
+}
+
+// Each quoted component of a profile denial is bounded on its own. The
+// components here are 300 bytes, and the whole URI stays below the 2,048-byte
+// SPIFFE ID limit, so the denial reaches the component check. The denial names
+// the specific cause, quotes at most 256 bytes of the component with its
+// original length, and does not hold the whole component.
+func TestX509SVIDProfileBoundsInvalidComponents(t *testing.T) {
+	segment := strings.Repeat("x", 299) + "!"
+	domain := strings.Repeat("d", 300)
+	for _, tc := range []struct{ name, value, component, cause string }{
+		{"path segment", "spiffe://cluster.local/ns/prod/sa/" + segment, segment,
+			"(a path segment is empty, a dot segment, or holds a character other than letters, digits, '.', '-' and '_': \"" + strings.Repeat("x", 254)},
+		{"trust domain", "spiffe://" + domain + "/ns/prod/sa/api", domain,
+			"(the trust domain must be at most 255 bytes, got 300: \"" + strings.Repeat("d", 254)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config, err := profileRequest(t, "web", "api", map[string]string{"-uris": tc.value}, Options{})
+			requireDenial(t, config, err, `annotation "`+testSignerName+`-uris": `+notOne+tc.cause)
+			msg := err.Error()
+			if !strings.Contains(msg, "... (300 bytes)") {
+				t.Errorf("denial %q does not give the 300-byte length of the component", msg)
+			}
+			if want := fmt.Sprintf("... (%d bytes)", len(tc.value)); !strings.HasSuffix(msg, want) {
+				t.Errorf("denial %q does not end with the length of the URI, %q", msg, want)
+			}
+			if strings.Contains(msg, tc.component) {
+				t.Errorf("denial holds the whole %d-byte component: %q", len(tc.component), msg)
+			}
+			if n := len(msg); n > 1500 {
+				t.Errorf("denial is %d bytes, want at most 1500", n)
+			}
+		})
 	}
 }

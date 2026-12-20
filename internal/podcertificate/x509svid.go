@@ -68,7 +68,7 @@ func validateSPIFFEIDWithPath(u *url.URL) error {
 		return fmt.Errorf("it is longer than %d bytes", spiffeIDMaxLen)
 	}
 	if err := validateTrustDomain(u.Host); err != nil {
-		return fmt.Errorf("trust domain %s: %w", outcome.QuoteValue(u.Host), err)
+		return fmt.Errorf("the trust domain %w: %s", err, outcome.QuoteValue(u.Host))
 	}
 	path := u.EscapedPath()
 	if path == "" || path == "/" {
@@ -76,12 +76,16 @@ func validateSPIFFEIDWithPath(u *url.URL) error {
 	}
 	for _, segment := range strings.Split(strings.TrimPrefix(path, "/"), "/") {
 		if segment == "" || segment == "." || segment == ".." || !spiffePathSegmentPattern.MatchString(segment) {
-			return fmt.Errorf("path segment %s is empty, a dot segment, or holds a character other than letters, digits, '.', '-' and '_'",
+			return fmt.Errorf("a path segment is empty, a dot segment, or holds a character other than letters, digits, '.', '-' and '_': %s",
 				outcome.QuoteValue(segment))
 		}
 	}
 	return nil
 }
+
+// x509SVIDURIRule is the rule that a profile denial of a URI value names
+// before its cause and the quoted URI.
+const x509SVIDURIRule = "--x509-svid-profile allows only a SPIFFE ID with a path (spiffe://<trust domain>/<path>) in the URI SAN"
 
 // checkX509SVIDURITokens checks the requested URI tokens before the parse.
 // url.Parse drops an empty fragment ("#" at the end), so the profile looks for
@@ -89,8 +93,7 @@ func validateSPIFFEIDWithPath(u *url.URL) error {
 func checkX509SVIDURITokens(tokens []string) error {
 	for _, token := range tokens {
 		if strings.Contains(token, "#") {
-			return fmt.Errorf("--x509-svid-profile allows only a SPIFFE ID with a path (spiffe://<trust domain>/<path>) "+
-				"in the URI SAN, and the value holds %s, which is not one: it has a fragment", outcome.QuoteValue(token))
+			return fmt.Errorf("%s, and the value holds a URI that is not one (it has a fragment): %s", x509SVIDURIRule, outcome.QuoteValue(token))
 		}
 	}
 	return nil
@@ -105,15 +108,14 @@ func checkX509SVIDURIs(subject string, uris []*url.URL) error {
 		for _, u := range uris {
 			s := u.String()
 			if _, dup := seen[s]; dup {
-				return fmt.Errorf("--x509-svid-profile allows exactly one URI SAN, and %s repeats %s", subject, outcome.QuoteValue(s))
+				return fmt.Errorf("--x509-svid-profile allows exactly one URI SAN, and %s repeats a URI: %s", subject, outcome.QuoteValue(s))
 			}
 			seen[s] = struct{}{}
 		}
 		return fmt.Errorf("--x509-svid-profile allows exactly one URI SAN, and %s has %d", subject, len(uris))
 	}
 	if err := validateSPIFFEIDWithPath(uris[0]); err != nil {
-		return fmt.Errorf("--x509-svid-profile allows only a SPIFFE ID with a path (spiffe://<trust domain>/<path>) "+
-			"in the URI SAN, and %s holds %s, which is not one: %w", subject, outcome.QuoteValue(uris[0].String()), err)
+		return fmt.Errorf("%s, and %s holds a URI that is not one (%w): %s", x509SVIDURIRule, subject, err, outcome.QuoteValue(uris[0].String()))
 	}
 	return nil
 }
