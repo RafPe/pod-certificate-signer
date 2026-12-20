@@ -561,3 +561,87 @@ func TestChartRendersAllowUnverifiedIdentitiesVerbatim(t *testing.T) {
 		})
 	}
 }
+
+const trustDomainKey = "signer.trust_domain"
+
+// Without signer.trust_domain the chart renders no --trust-domain argument,
+// so a default install renders the same Deployment arguments as before.
+// values.yaml keeps the key as a comment only.
+func TestChartDefaultsDoNotSetTrustDomain(t *testing.T) {
+	if out := renderChart(t); strings.Contains(out, "--trust-domain") {
+		t.Fatalf("default render carries --trust-domain:\n%s", out)
+	}
+	values, err := os.ReadFile(filepath.Join(chartDir(t), "values.yaml"))
+	if err != nil {
+		t.Fatalf("read values.yaml: %v", err)
+	}
+	for line := range strings.SplitSeq(string(values), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "trust_domain:") {
+			t.Fatalf("values.yaml sets trust_domain (%q); keep it as a comment only", line)
+		}
+	}
+}
+
+// A valid signer.trust_domain renders --trust-domain, and the DNS SAN admission
+// policy keeps the cluster FQDN.
+func TestChartRendersTrustDomain(t *testing.T) {
+	for _, td := range []string{"corp.example", "my_domain", strings.Repeat("a", 255)} {
+		t.Run(td[:min(len(td), 20)], func(t *testing.T) {
+			out := renderChart(t, "string:"+trustDomainKey+"="+td)
+			if !strings.Contains(out, "- --trust-domain="+td+"\n") {
+				t.Errorf("rendered Deployment does not carry --trust-domain=%s:\n%s", td, out)
+			}
+			if !strings.Contains(out, "- --cluster-fqdn=cluster.local\n") {
+				t.Errorf("rendered Deployment does not keep --cluster-fqdn=cluster.local:\n%s", out)
+			}
+		})
+	}
+	out := renderChart(t, "string:"+trustDomainKey+"=corp.example", "admissionPolicies.dnsSANValidation.enabled=true")
+	policy := out[strings.Index(out, "kind: ValidatingAdmissionPolicy\n"):]
+	if !strings.Contains(policy, "cluster.local") || strings.Contains(policy, "corp.example") {
+		t.Errorf("DNS SAN admission policy must use the cluster FQDN, not the trust domain:\n%s", policy)
+	}
+}
+
+// A present signer.trust_domain that is not a valid SPIFFE trust domain fails
+// the render and names the key: an empty string, null, a non-string value,
+// uppercase, a scheme, a port, whitespace and more than 255 bytes.
+func TestChartRejectsInvalidTrustDomain(t *testing.T) {
+	cases := map[string]string{
+		"empty":     "string:" + trustDomainKey + "=",
+		"null":      trustDomainKey + "=null",
+		"number":    trustDomainKey + "=123",
+		"bool":      trustDomainKey + "=true",
+		"uppercase": "string:" + trustDomainKey + "=Corp.example",
+		"scheme":    "string:" + trustDomainKey + "=spiffe://corp.example",
+		"port":      "string:" + trustDomainKey + "=corp.example:8443",
+		"space":     "string:" + trustDomainKey + "=corp example",
+		"too long":  "string:" + trustDomainKey + "=" + strings.Repeat("a", 256),
+	}
+	for name, value := range cases {
+		t.Run(name, func(t *testing.T) {
+			out, err := renderChartResult(t, value)
+			if err == nil {
+				t.Fatalf("helm template succeeded for %s, want a failure:\n%s", value, out)
+			}
+			if !strings.Contains(out, trustDomainKey+" must be") {
+				t.Errorf("helm template output = %q, want a message that names %s", out, trustDomainKey)
+			}
+		})
+	}
+}
+
+// The chart refuses signer.trust_domain with allow_unverified_identities true,
+// as the controller refuses both flags. A string "false" is not true.
+func TestChartTrustDomainConflictsWithUnverified(t *testing.T) {
+	for _, allow := range []string{allowKey + "=true", "string:" + allowKey + "=True"} {
+		out, err := renderChartResult(t, "string:"+trustDomainKey+"=corp.example", allow)
+		if err == nil || !strings.Contains(out, "cannot be combined") {
+			t.Errorf("helm template (%s) error = %v, want the conflict failure:\n%s", allow, err, out)
+		}
+	}
+	out := renderChart(t, "string:"+trustDomainKey+"=corp.example", "string:"+allowKey+"=false")
+	if !strings.Contains(out, "- --trust-domain=corp.example\n") {
+		t.Errorf("rendered Deployment does not carry --trust-domain:\n%s", out)
+	}
+}

@@ -123,8 +123,11 @@ type flags struct {
 	requireCAHistory                  bool
 	manager                           managerConfig
 	certOpts                          podcertificate.Options
-	auditEnabled                      bool
-	audit                             audit.Options
+	// trustDomainSet records that --trust-domain was given, so that an
+	// explicit empty value fails instead of meaning "unset".
+	trustDomainSet bool
+	auditEnabled   bool
+	audit          audit.Options
 }
 
 // commaList is a flag.Value for a comma-separated list. Each use replaces the
@@ -153,6 +156,17 @@ func registerFlags(fs *flag.FlagSet) *flags {
 	fs.StringVar(&f.caCertPath, "ca-cert-path", "", "CA certificate file.")
 	fs.StringVar(&f.caKeyPath, "ca-key-path", "", "CA private key file.")
 	fs.StringVar(&f.certOpts.ClusterFQDN, "cluster-fqdn", podcertificate.DefaultClusterFQDN, "The FQDN of the cluster.")
+	fs.Func("trust-domain",
+		"The SPIFFE trust domain of the two SPIFFE IDs in the verified identity set: "+
+			"spiffe://<trust domain>/ns/<namespace>/sa/<service account> and spiffe://<trust domain>/ns/<namespace>/pod/<pod>. "+
+			"Unset by default: the trust domain is then the --cluster-fqdn value. It changes no DNS name and not the "+
+			"${cluster.fqdn} placeholder. Lowercase ASCII letters, digits, '.', '-' and '_', 1 to 255 bytes. The controller "+
+			"does not start when it is set together with --allow-unverified-identities. See ADR-0009.",
+		func(value string) error {
+			f.certOpts.TrustDomain = value
+			f.trustDomainSet = true
+			return nil
+		})
 	fs.StringVar(&f.manager.leaderElectionID, "leader-election-id", "pcs-leader-election",
 		"The name of the Lease used to coordinate leader election between replicas.")
 	fs.StringVar(&f.manager.leaderElectionNamespace, "leader-election-namespace", "",
@@ -390,8 +404,14 @@ func validateFlags(f *flags) error {
 	if certOpts.ClusterFQDN == "" {
 		return errors.New("the --cluster-fqdn flag must not be empty")
 	}
+	// Options treats an empty TrustDomain as "use the cluster FQDN". An
+	// explicit --trust-domain= is a set value, so it fails as an empty
+	// --cluster-fqdn does (ADR-0009).
+	if f.trustDomainSet && certOpts.TrustDomain == "" {
+		return errors.New("the --trust-domain flag must not be empty; omit it to use the cluster FQDN")
+	}
 	if err := certOpts.Validate(); err != nil {
-		return fmt.Errorf("invalid certificate options (--cluster-fqdn, --allow-unverified-identities, --require-namespaced-identities): %w", err)
+		return fmt.Errorf("invalid certificate options (--cluster-fqdn, --trust-domain, --allow-unverified-identities, --require-namespaced-identities): %w", err)
 	}
 	if certOpts.ClusterFQDNOverlapsShortForms() {
 		logStartWarning("the cluster FQDN ends in a \"pod\" or \"svc\" label, so the signer can issue the same "+

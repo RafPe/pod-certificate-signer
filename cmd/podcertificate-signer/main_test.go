@@ -552,3 +552,58 @@ func TestStartWarningsThroughTheLogLevelFlag(t *testing.T) {
 		t.Error("--zap-log-level=warn parsed, want an error: it is not an accepted level")
 	}
 }
+
+// --trust-domain is unset by default, so the SPIFFE IDs keep the cluster FQDN.
+// A set value reaches the certificate options.
+func TestTrustDomainFlag(t *testing.T) {
+	f := parseFlags(t)
+	if f.certOpts.TrustDomain != "" {
+		t.Errorf("--trust-domain defaults to %q, want unset", f.certOpts.TrustDomain)
+	}
+	if err := validateFlags(f); err != nil {
+		t.Errorf("validateFlags(no --trust-domain) = %v, want nil", err)
+	}
+	f = parseFlags(t, "--cluster-fqdn=e2e.internal", "--trust-domain=corp.example")
+	if f.certOpts.TrustDomain != "corp.example" || f.certOpts.ClusterFQDN != "e2e.internal" {
+		t.Errorf("certOpts = %+v, want trust domain corp.example and cluster FQDN e2e.internal", f.certOpts)
+	}
+	if err := validateFlags(f); err != nil {
+		t.Errorf("validateFlags(--trust-domain=corp.example) = %v, want nil", err)
+	}
+}
+
+// An explicit empty --trust-domain fails startup, as an empty --cluster-fqdn
+// does: the operator set it, and a silent fallback to the cluster FQDN would
+// issue IDs that the operator did not ask for.
+func TestValidateFlagsRejectsEmptyTrustDomain(t *testing.T) {
+	f := parseFlags(t, "--trust-domain=")
+	err := validateFlags(f)
+	if err == nil || !strings.Contains(err.Error(), "--trust-domain") {
+		t.Fatalf("validateFlags(--trust-domain=) = %v, want an error that names the flag", err)
+	}
+}
+
+// An invalid trust domain fails startup and the error names the value.
+func TestValidateFlagsRejectsInvalidTrustDomain(t *testing.T) {
+	for _, td := range []string{"Corp.example", "spiffe://corp.example", "corp.example:443", "corp example", strings.Repeat("a", 256)} {
+		t.Run(td[:min(len(td), 20)], func(t *testing.T) {
+			err := validateFlags(parseFlags(t, "--trust-domain="+td))
+			if err == nil || !strings.Contains(err.Error(), "trust domain") {
+				t.Fatalf("validateFlags(--trust-domain=%q) = %v, want a trust domain error", td, err)
+			}
+		})
+	}
+}
+
+// --trust-domain and --allow-unverified-identities cannot both be set.
+func TestValidateFlagsRejectsTrustDomainWithUnverified(t *testing.T) {
+	err := validateFlags(parseFlags(t, "--trust-domain=corp.example", "--allow-unverified-identities=true"))
+	if err == nil {
+		t.Fatal("validateFlags() = nil, want a refusal")
+	}
+	for _, want := range []string{"--trust-domain", "--allow-unverified-identities"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("validateFlags() error = %q, want it to contain %q", err, want)
+		}
+	}
+}
