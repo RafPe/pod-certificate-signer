@@ -1,0 +1,91 @@
+# EXAMPLE ONLY. Limit which namespaces and service accounts may use a signer
+# that runs with --x509-svid-profile (Helm: signer.x509_svid_profile: true).
+# The chart does not apply this policy. Apply it with `kubectl apply -f`.
+#
+# Why: with the profile, the signer gives each certificate a URI SAN (the
+# service-account SPIFFE ID) and the client and server extended key usages,
+# also to a podCertificate projection that sets no annotation. A policy that
+# checks only annotation keys, such as validating-admission-policy.yaml or
+# validating-admission-policy-eku.yaml with its profileSigner variable set to
+# false, does not see such a projection. This policy checks every projection
+# for the signer, with or without annotations.
+#
+# Recommended: run the profile on its own signer release, with its own signer
+# name and CA, and keep server-only tenants on a signer without the profile.
+#
+# The rules, for each Pod with a podCertificate projection for the signer:
+#   1. The namespace has the label pcs.example.org/x509-svid=true.
+#   2. The service account of the pod is in the comma-separated namespace
+#      annotation pcs.example.org/x509-svid-service-accounts. A pod without
+#      spec.serviceAccountName runs as "default".
+# Pods without such a projection are not changed by this policy.
+#
+# Before you apply it, replace the signer name, the label key and the
+# annotation key with your own. Test it on your target cluster with
+# `kubectl apply --dry-run=server` before you enforce it. This policy checks
+# Pods only. It does not stop a client that writes a PodCertificateRequest
+# directly; keep the RBAC for PodCertificateRequests limited to the nodes.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: pcs-x509-svid-signer-access
+spec:
+  # Fail closed: if the kube-apiserver cannot evaluate the policy, it rejects
+  # the pod.
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      # spec.volumes and spec.serviceAccountName cannot change after the pod is
+      # created, so CREATE is enough.
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+  variables:
+    - name: signerName
+      expression: "'example.org/signer'"
+    # The pod has a podCertificate projection for the signer, with or without
+    # userAnnotations.
+    - name: usesSigner
+      expression: >-
+        has(object.spec.volumes) &&
+        object.spec.volumes.exists(v,
+          has(v.projected) && has(v.projected.sources) &&
+          v.projected.sources.exists(s,
+            has(s.podCertificate) && s.podCertificate.signerName == variables.signerName))
+    - name: serviceAccount
+      expression: >-
+        has(object.spec.serviceAccountName) && object.spec.serviceAccountName != ''
+          ? object.spec.serviceAccountName
+          : 'default'
+    - name: namespaceAllowed
+      expression: >-
+        has(namespaceObject.metadata.labels) &&
+        'pcs.example.org/x509-svid' in namespaceObject.metadata.labels &&
+        namespaceObject.metadata.labels['pcs.example.org/x509-svid'] == 'true'
+    - name: allowedServiceAccounts
+      expression: >-
+        has(namespaceObject.metadata.annotations) &&
+        'pcs.example.org/x509-svid-service-accounts' in namespaceObject.metadata.annotations
+          ? namespaceObject.metadata.annotations['pcs.example.org/x509-svid-service-accounts'].split(',').map(n, n.trim())
+          : []
+  validations:
+    - expression: >-
+        !variables.usesSigner ||
+        (variables.namespaceAllowed && variables.serviceAccount in variables.allowedServiceAccounts)
+      messageExpression: >-
+        'service account ' + variables.serviceAccount + ' in namespace ' + namespaceObject.metadata.name +
+        ' may not use signer ' + variables.signerName +
+        ', which issues X.509-SVIDs with client and server usage; set the namespace label pcs.example.org/x509-svid=true' +
+        ' and list the service account in the namespace annotation pcs.example.org/x509-svid-service-accounts'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: pcs-x509-svid-signer-access
+spec:
+  policyName: pcs-x509-svid-signer-access
+  validationActions: ["Deny"]
+  # Applies to all namespaces. A namespace without the label cannot use the
+  # signer.
+  matchResources: {}
