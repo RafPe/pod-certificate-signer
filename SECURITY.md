@@ -162,6 +162,13 @@ Residual exposure, and how to limit it:
   ID names the account, not the pod: each pod of the account gets the same ID.
   See "X.509-SVID profile" in
   [docs/configuration.md](docs/configuration.md#x509-svid-profile).
+- **With `--x509-svid-profile` on, a projection that asks for no usage gets
+  client authentication.** A `podCertificate` projection without an `eku` key
+  gets `clientAuth` and `serverAuth`, also in a namespace that an EKU admission
+  policy treats as server-only. Before you turn the flag on, limit which
+  namespaces and service accounts may use the signer with
+  `examples/validating-admission-policy-x509-svid.yaml`, and keep server-only
+  tenants on a signer release without the flag.
 - **`${...}` interpolation** resolves only from request fields that
   kube-apiserver verifies (`pod.name`, `pod.namespace`, `pod.uid`,
   `pod.serviceAccountName`, `node.name`). It also resolves the

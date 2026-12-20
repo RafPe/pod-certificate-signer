@@ -359,7 +359,9 @@ SPIFFE IDs in the verified identity set. It is unset by default.
 
 `<fqdn>` is the effective `--cluster-fqdn`, including a custom value. An install
 without the flag issues the same identity fields as before. The signer issues a
-URI SAN only when the request asks for it in `uris`. The flag adds no URI. A
+URI SAN only when the request asks for it in `uris`, or when
+[`--x509-svid-profile`](#x509-svid-profile) adds the service-account ID. The
+trust domain flag itself adds no URI. A
 flag value equal to `<fqdn>` changes no ID.
 
 - **Validation.** The value uses the SPIFFE trust domain alphabet: lowercase
@@ -432,9 +434,23 @@ and the alternatives.
 
 ### X.509-SVID profile
 
-`--x509-svid-profile` (Helm `signer.x509_svid_profile`) makes every issued
-certificate an X.509-SVID leaf. It is off by default. With the flag off,
-nothing changes.
+`--x509-svid-profile` (Helm `signer.x509_svid_profile`) makes every
+certificate that the signer issues with the flag on an X.509-SVID leaf. It is
+off by default. With the flag off, nothing changes.
+
+> [!WARNING]
+> **The flag gives client authentication to projections that ask for no
+> usage.** With the flag on, a `podCertificate` projection without an `eku`
+> key gets `clientAuth` and `serverAuth`, and one URI SAN. Without the flag it
+> gets `serverAuth` only and no URI SAN. This applies in every namespace that
+> can use the signer, also in a namespace that
+> `examples/validating-admission-policy-eku.yaml` treats as server-only: that
+> policy checks only an explicit `eku` key, and the identity policy checks only
+> identity keys. Before you turn the flag on, limit which namespaces and
+> service accounts may use the signer, for projections with and without
+> annotations. See [Restricting annotations with a
+> ValidatingAdmissionPolicy](#restricting-annotations-with-a-validatingadmissionpolicy).
+> Keep server-only tenants on a signer release without the flag.
 
 | | Flag off (default) | Flag on |
 | --- | --- | --- |
@@ -460,13 +476,20 @@ workload needs no identity annotation.
   non-root path. Each path segment holds only letters, digits, `.`, `-` and
   `_`. The signer denies user information, a port, a query, a fragment, percent
   encoding, an empty segment and a dot segment.
-- **Denials.** The denial message names the annotation and the rule, for
-  example `annotation "example.org/signer-eku": --x509-svid-profile requires the
-  extended key usages client and server`.
-- **Order of checks.** The signer checks the final certificate against the
-  profile before the SAN check of `--require-namespaced-identities`. With both
-  flags on, the added URI SAN satisfies that check, also for a pod whose name
-  has a label over 63 characters and so has no default DNS SAN.
+- **Denials.** The request gets a `Denied` condition with reason
+  `InvalidUnverifiedUserAnnotations`. The message names the annotation and the
+  rule, for example `annotation "example.org/signer-eku": --x509-svid-profile
+  requires the extended key usages client and server`. The profile quotes at
+  most 256 bytes of a requested value.
+- **`eku` value.** The tokens of the value must be `client` and `server`, in
+  any order. A repeated token counts once, so `server,client,client` is
+  accepted and `server,server` is denied.
+- **Order of checks.** The signer checks each field when it resolves it: a
+  parse error, an interpolation error or a value outside the verified identity
+  set denies first. The profile check of the final configuration then runs
+  before the SAN check of `--require-namespaced-identities`. With both flags
+  on, the added URI SAN satisfies that check, also for a pod whose name has a
+  label over 63 characters and so has no default DNS SAN.
 - **Not supported.** `--allow-unverified-identities` together with the flag.
   The flag needs an image released after 3.2.1. An older image exits on the
   unknown flag.
@@ -475,16 +498,52 @@ workload needs no identity annotation.
 SAN and requires both usages when the extended key usage is present.
 Consumers do not agree: go-spiffe 2.11.0 rejects zero or two URI SANs and
 ignores the extended key usage, OpenSSL enforces the usage, and the Envoy
-1.40.2 SPIFFE validator uses the first URI SAN. Only the issuer can make one
-leaf safe for all three.
+1.40.2 SPIFFE validator uses the first URI SAN. Only the issuer can give each
+leaf a shape that all three accept. The guarantee covers new certificates from
+replicas that run with the flag. A peer still validates the chain: it must
+trust the CA for the trust domain, and the CA must permit the URI (name
+constraints). A peer can rely on the shape for each leaf of a CA only when
+every signer that uses that CA runs with the flag, for example a separate
+signer release with its own CA.
 
-**Turning it on.** A workload that requests two URIs, one usage or a URI that
-is not a SPIFFE ID is denied at its next renewal. Its current certificate stays
-valid until it expires. Before you set the flag, find the workloads with a
-`uris` or `eku` value in `spec.unverifiedUserAnnotations` and in the deprecated
-pod annotations. Remove the values or change them to one SPIFFE ID and
-`client,server`. To run SVIDs and other certificates side by side, run a second
-signer release with its own signer name and CA. Use
+**Rollout.** Keep one authorized SPIFFE ID and both usages through the
+rollout, and change the identity of a workload only after its peers accept the
+new one:
+
+1. Find each workload of the signer with a `uris`, `eku` or `cn` value, in
+   `spec.unverifiedUserAnnotations` and in the deprecated pod annotations. Note
+   which SPIFFE ID the peers of each workload authorize.
+2. Apply the admission policies of the warning above.
+3. Make each workload with explicit values valid under the profile while the
+   flag is still off: one SPIFFE ID of the pod in `uris` (the one that its
+   peers authorize) and `eku: client,server`. Such a request issues with and
+   without the flag. Do not remove the `uris` or `eku` key in this step.
+4. Configure the verifiers first: each verifier accepts the IDs that the
+   workloads will present, with the trust bundle of the trust domain.
+5. Set `signer.x509_svid_profile: true` and roll out the controller. Check that
+   each replica runs with `--x509-svid-profile=true`; the leader can move to
+   any replica.
+6. Wait for each workload to renew. Check the new certificate (one URI SAN,
+   both usages), that the application reloaded the credential bundle, and
+   that the request has no `Denied` condition with reason
+   `InvalidUnverifiedUserAnnotations`.
+7. Only for a workload that must change to the service-account ID: authorize
+   that ID at its peers, then remove its `uris` key. A workload that requested
+   the pod ID gets a different ID, the service-account ID, after its `uris` key
+   is removed. Each pod of the account gets that same ID.
+
+A workload that the profile denies is denied at its next renewal. Its current
+certificate stays valid until it expires.
+
+**Rollback.** Before you remove the flag, restore compatible values on each
+workload that depends on the profile defaults: a `uris` value with the ID that
+its peers authorize, and `eku: client,server` where it needs client use.
+Without the flag, a projection with neither a `uris` nor an `eku` key gets no
+URI SAN and `serverAuth` only at its next renewal. A workload with explicit
+values keeps them.
+
+To run SVIDs and other certificates side by side, run a second signer release
+with its own signer name and CA. Use
 [`examples/workload-pod-x509-svid.yaml`](https://github.com/rafpe/pod-certificate-signer/blob/main/examples/workload-pod-x509-svid.yaml)
 for a workload without an identity annotation.
 [ADR-0010](adr/0010-x509-svid-leaf-profile.md) records the decision and the
@@ -617,7 +676,8 @@ Turn the flag on before 4.0.0 to find the workloads that it affects:
   is denied with the flag on.
 - A certificate needs a DNS or URI SAN. A pod with a label longer than 63
   characters in its name has no default DNS SAN, so it needs a SPIFFE ID in the
-  `uris` annotation.
+  `uris` annotation. With `--x509-svid-profile` the signer adds the
+  service-account ID, so such a pod needs no annotation.
 - Turn off `--allow-unverified-identities`, or set
   `--require-namespaced-identities=false` explicitly before you upgrade to
   4.0.0.
@@ -663,7 +723,19 @@ are. At admission time, they control which pods can set signer-prefixed
 [`examples/validating-admission-policy-eku.yaml`](https://github.com/rafpe/pod-certificate-signer/blob/main/examples/validating-admission-policy-eku.yaml)
 is a second, standalone example for `eku`. It uses a namespace label to control
 which extended key usages a workload can request: `server`, `client`, or both.
-Thus you can limit client-auth certificates to specific namespaces.
+Thus you can limit client-auth certificates to specific namespaces. For a
+signer with `--x509-svid-profile`, set its `profileSigner` variable to `true`:
+then a projection without an `eku` key needs the namespace profile `both`,
+because the signer gives it client and server usage.
+
+[`examples/validating-admission-policy-x509-svid.yaml`](https://github.com/rafpe/pod-certificate-signer/blob/main/examples/validating-admission-policy-x509-svid.yaml)
+limits which namespaces and service accounts may use a signer with
+`--x509-svid-profile`. It checks every projection for the signer, also one
+without annotations: the namespace needs the label
+`pcs.example.org/x509-svid=true`, and the service account of the pod must be
+in the namespace annotation `pcs.example.org/x509-svid-service-accounts`. It
+checks pods only. Keep the RBAC for PodCertificateRequests limited to the
+nodes.
 
 **When to use it.** If you enable `--allow-unverified-identities`, this policy
 alone does not replace the verified identity set: within an allowed namespace,

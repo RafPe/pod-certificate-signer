@@ -42,7 +42,8 @@ The consumers of a SPIFFE leaf do not agree on what they check:
 So a leaf that one consumer accepts can fail in another, or a two-URI leaf can
 be checked against the bundle of its first URI only. A verifier cannot fix this
 on its side, because each verifier sees only its own checks. Only the issuer can
-make every leaf of one CA safe for all three consumers.
+give each leaf a shape that all three consumers accept. For every leaf of one
+CA, this needs every signer that uses the CA to enforce that shape.
 
 A workload that wants an SVID today must also write the SPIFFE ID into its
 manifest, as a literal or with `${...}` placeholders. With
@@ -55,7 +56,8 @@ Add the opt-in flag `--x509-svid-profile` and the Helm value
 `signer.x509_svid_profile`. Both are off by default. With the flag off, nothing
 changes.
 
-With the flag on, each issued certificate is an X.509-SVID leaf:
+With the flag on, each certificate that the signer issues is an X.509-SVID
+leaf:
 
 - **Exactly one URI SAN, a SPIFFE ID with a path.** The URI has the `spiffe`
   scheme, a trust domain and a non-root path. Each path segment holds only
@@ -69,17 +71,26 @@ With the flag on, each issued certificate is an X.509-SVID leaf:
 - **One requested URI.** The URI must be one of the SPIFFE IDs of the verified
   set: the service-account ID or the pod ID. The profile does not exclude the
   pod ID.
-- **Denied `uris` values.** Two or more URIs, the same URI two times, and a URI
-  that is not a SPIFFE ID with a path. The denial message names the annotation
-  and the rule.
+- **Denied `uris` values.** Two or more URIs, the same URI two times, a token
+  with a fragment delimiter `#` (also an empty fragment, which the URL parser
+  drops), and a URI that is not a SPIFFE ID with a path. The denial message
+  names the annotation and the rule, and quotes at most 256 bytes of a
+  requested value, so the `Denied` condition stays within the API limit.
 - **Extended key usage.** The default is `clientAuth` and `serverAuth`. An `eku`
-  value that is not both is denied, with a message that names the annotation.
+  value whose tokens are not both `client` and `server` is denied, with a
+  message that names the annotation. The order does not matter, and a repeated
+  token counts once.
+- **Advice.** A denial does not advise `--allow-unverified-identities`, which
+  cannot be combined with the flag, and proposes a `${...}` placeholder only
+  while interpolation is on.
 - **Unchanged.** The DNS SANs, the common name, the key usage, the duration and
   the refresh hint keep their behavior.
-- **Order of checks.** The signer checks the final configuration against the
-  profile before the SAN check of `--require-namespaced-identities`. A denial
-  names the profile rule first. With both flags on, the added URI SAN satisfies
-  the strict SAN check, also for a pod with no default DNS SAN.
+- **Order of checks.** The signer checks each field when it resolves it, so a
+  parse, interpolation or identity error of a field can deny first. The
+  profile check of the final configuration runs before the SAN check of
+  `--require-namespaced-identities`: a configuration that breaks both gets the
+  profile denial. With both flags on, the added URI SAN satisfies the strict
+  SAN check, also for a pod with no default DNS SAN.
 - **Conflict.** The controller does not start with `--x509-svid-profile` and
   `--allow-unverified-identities`. The chart does not render with
   `signer.x509_svid_profile: true` and `signer.allow_unverified_identities:
@@ -98,42 +109,73 @@ in one major release make migration harder.
 
 ## Consequences
 
-* Good: a verifier can rely on the CA. Each leaf of a signer with the flag has
-  one SPIFFE ID and both usages, so go-spiffe, OpenSSL and Envoy accept the same
-  leaf for client and for server use.
+* Good: each new leaf from a replica with the flag has one SPIFFE ID and both
+  usages, the shape that go-spiffe, OpenSSL and Envoy expect for client and for
+  server use. A peer still validates the chain and must trust the CA for the
+  trust domain.
 * Good: a workload needs no identity annotation. The default ID follows the
   trust domain of ADR-0009 without a change to the manifest.
 * Good: the default is the service-account ID, the identity that SPIRE, Istio
   and cert-manager csi-driver-spiffe give a Kubernetes workload.
+* Bad: a projection without an `eku` key gets `clientAuth` too. This applies
+  in every namespace that can use the signer, also in a namespace that an EKU
+  admission policy, such as `examples/validating-admission-policy-eku.yaml`
+  with `profileSigner` false, treats as server-only. The operator must limit
+  which namespaces and service accounts may use the signer before the flag is
+  on, for projections with and without annotations
+  (`examples/validating-admission-policy-x509-svid.yaml`), and keep
+  server-only tenants on a signer without the flag.
 * Bad: after the operator turns the flag on, a workload that requests two URIs,
   one usage or a URI that is not a SPIFFE ID is denied at its next renewal.
   The certificate that it holds stays valid until it expires.
-* Bad: a request without a service account name and without `uris` is denied.
-  Kubernetes sets a service account on each pod, so this is expected only for a
-  request that a client other than kubelet writes.
+* Neutral: a request without a service account name and without `uris` is
+  denied. The API server validates the service account name of each
+  PodCertificateRequest, also from a writer other than kubelet, so a request
+  that the API server stores is not expected to reach this case.
 * Neutral: a service-account SPIFFE ID names the account, not the pod. Each pod
   of the account gets the same ID. A workload that needs a pod identity
   requests the pod ID in `uris`.
-* Neutral: the flag changes no CA, no key and no ClusterTrustBundle. The same CA
-  signs SVIDs and, on another signer release, other certificates.
+* Neutral: the flag changes no CA, no key and no ClusterTrustBundle. A peer can
+  rely on the leaf shape for each leaf of a CA only when every signer that uses
+  that CA runs with the flag. A separate signer release with its own CA gives
+  that.
 
 ## Migration
 
-1. Find each workload of the signer that sets `uris` or `eku`, in
-   `spec.unverifiedUserAnnotations` and in the deprecated pod annotations.
-2. Remove the values, or change them to one SPIFFE ID of the pod and
-   `client,server`. A workload without the values gets the service-account ID
-   and both usages.
-3. Check that each verifier accepts the service-account ID with the trust
-   bundle of its trust domain.
-4. Set `signer.x509_svid_profile: true` and roll out the controller.
-5. Watch for `Denied` requests with reason `InvalidUserConfig` and a message
-   that names `--x509-svid-profile`.
+Keep one authorized SPIFFE ID and both usages through the rollout. Change the
+identity of a workload only after its peers accept the new one.
 
-**Rollback.** Remove `signer.x509_svid_profile` or set it to false. A workload
-without a `uris` annotation then gets no URI SAN and the server usage only at
-its next renewal. Restore its `uris` and `eku` values before the rollback when
-its peers need them.
+1. Find each workload of the signer with a `uris`, `eku` or `cn` value, in
+   `spec.unverifiedUserAnnotations` and in the deprecated pod annotations. Note
+   the SPIFFE ID that the peers of each workload authorize.
+2. Apply admission policies that limit which namespaces and service accounts
+   may use the signer, for projections with and without annotations.
+3. While the flag is off, make each workload with explicit values valid under
+   the profile: one SPIFFE ID of the pod in `uris` (the one that its peers
+   authorize) and `eku: client,server`. Such a request issues with and without
+   the flag. Do not remove a `uris` or `eku` key in this step.
+4. Configure the verifiers first: each verifier accepts the IDs that the
+   workloads will present, with the trust bundle of the trust domain.
+5. Set `signer.x509_svid_profile: true` and roll out the controller. Check that
+   each replica runs with `--x509-svid-profile=true`, because the leader can
+   move to any replica.
+6. Wait for each workload to renew. Check the new certificate, the reload of
+   the credential bundle by the application, and that no request has a
+   `Denied` condition with reason `InvalidUnverifiedUserAnnotations`. A profile
+   denial names the annotation and `--x509-svid-profile`. Other denials, such
+   as an identity or parse error, have the same reason.
+7. Only for a workload that must change to the service-account ID: authorize
+   that ID at its peers, then remove the `uris` key. A workload that requested
+   the pod ID gets a different ID, the service-account ID, after its `uris`
+   key is removed.
+
+**Rollback.** Before you remove the flag, restore compatible values on each
+workload that depends on the profile defaults: a `uris` value with the ID that
+its peers authorize, and `eku: client,server` where it needs client use. Then
+remove `signer.x509_svid_profile` or set it to false. Without the flag, a
+projection with neither a `uris` nor an `eku` key gets no URI SAN and the
+server usage only at its next renewal. A workload with explicit values keeps
+them.
 
 ## Implementation Plan
 
@@ -152,6 +194,10 @@ its peers need them.
   the Deployment template.
 * `examples/workload-pod-x509-svid.yaml`: a workload without an identity
   annotation.
+* `examples/validating-admission-policy-x509-svid.yaml`: an admission policy
+  that limits the namespaces and service accounts that may use a signer with
+  the flag. `examples/validating-admission-policy-eku.yaml` gets a
+  `profileSigner` variable for such a signer.
 * `test/svidcheck`: the go-spiffe consumer of the e2e suite, in its own module.
   go-spiffe 2.11.0 in the signer `go.mod` would raise the versions of grpc,
   genproto and cel.dev/expr that the signer binary links.
@@ -161,8 +207,9 @@ its peers need them.
 - [x] Unit tests in `internal/podcertificate`: the default ID with the trust
       domain unset and set, two URIs, a repeated URI, URIs that are not a
       SPIFFE ID, one usage, no service account name, the pod ID alone, strict
-      mode on and off, dotted names, the order of checks, the final leaf check
-      and the conflict.
+      mode on and off, dotted names, the order of checks through
+      `finalChecks` and through `NewConfig`, an empty fragment, bounded
+      quotes, the advice of the denials, and the conflict.
 - [x] Flag tests and offline chart renders in `cmd/podcertificate-signer`.
 - [x] An envtest spec with a manager that runs with the profile and strict
       mode: one issued request without an annotation, and denied requests.
@@ -171,6 +218,8 @@ its peers need them.
       go-spiffe 2.11.0 `x509svid.ParseAndVerify` and `openssl verify -purpose
       sslserver` and `-purpose sslclient` accept, and a request for client only
       is denied.
+- [ ] Kind admission specs: both policy examples judge dry-run pod creates,
+      also for a projection without annotations.
 
 ## Alternatives Considered
 

@@ -7,8 +7,9 @@
 #   spiffe://<trust domain>/ns/default/sa/default
 # The trust domain is the --trust-domain value, else the --cluster-fqdn value.
 # The certificate also gets the client and server extended key usages and the
-# default DNS SANs. Thus a go-spiffe, OpenSSL or Envoy peer accepts it as an
-# X.509-SVID for client and server use.
+# default DNS SANs. Thus it has the X.509-SVID leaf shape that go-spiffe,
+# OpenSSL and Envoy expect for client and server use. A peer still validates
+# the chain: it must trust the CA of the signer for the trust domain.
 #
 # A signer without the profile issues this manifest too, but without a URI SAN
 # and with the server usage only.
@@ -26,7 +27,7 @@ spec:
   restartPolicy: Never
   containers:
   - name: sleeper
-    image: busybox:1.37
+    image: busybox:1.37.0
     command: ["sleep", "600"]
     securityContext:
       allowPrivilegeEscalation: false
