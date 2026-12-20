@@ -141,7 +141,8 @@ missing. A missing key means the controller uses the cluster FQDN as the SPIFFE
 trust domain (ADR-0009). values.yaml does not set the key, so that Helm keeps an
 explicit null. A present value must be a string that follows the SPIFFE trust
 domain grammar: lowercase ASCII letters, digits, ".", "-" and "_", 1 to 255
-bytes. Any other value, an empty string or null included, fails the render.
+bytes, with no empty dot-separated label (ADR-0009). Any other value, an empty
+string or null included, fails the render.
 */}}
 {{- define "pod-certificate-signer.trustDomain" -}}
 {{- if hasKey .Values.signer "trust_domain" -}}
@@ -149,8 +150,8 @@ bytes. Any other value, an empty string or null included, fails the render.
 {{- if not (kindIs "string" $raw) -}}
 {{- fail (printf "signer.trust_domain must be a string, got %s; remove the key to use the cluster FQDN" (ternary "null" (kindOf $raw) (kindIs "invalid" $raw))) -}}
 {{- end -}}
-{{- if not (regexMatch "^[a-z0-9._-]{1,255}$" $raw) -}}
-{{- fail (printf "signer.trust_domain must be 1 to 255 lowercase ASCII letters, digits, '.', '-' or '_' (a SPIFFE trust domain without scheme or port), got %q; remove the key to use the cluster FQDN" $raw) -}}
+{{- if or (gt (len $raw) 255) (not (regexMatch "^[a-z0-9_-]+([.][a-z0-9_-]+)*$" $raw)) -}}
+{{- fail (printf "signer.trust_domain must be 1 to 255 bytes of labels of lowercase ASCII letters, digits, '-' or '_', separated by single dots, with no leading or trailing dot (a SPIFFE trust domain without scheme or port), got %q; remove the key to use the cluster FQDN" $raw) -}}
 {{- end -}}
 {{- $raw -}}
 {{- end -}}

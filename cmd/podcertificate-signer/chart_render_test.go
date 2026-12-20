@@ -608,15 +608,19 @@ func TestChartRendersTrustDomain(t *testing.T) {
 // uppercase, a scheme, a port, whitespace and more than 255 bytes.
 func TestChartRejectsInvalidTrustDomain(t *testing.T) {
 	cases := map[string]string{
-		"empty":     "string:" + trustDomainKey + "=",
-		"null":      trustDomainKey + "=null",
-		"number":    trustDomainKey + "=123",
-		"bool":      trustDomainKey + "=true",
-		"uppercase": "string:" + trustDomainKey + "=Corp.example",
-		"scheme":    "string:" + trustDomainKey + "=spiffe://corp.example",
-		"port":      "string:" + trustDomainKey + "=corp.example:8443",
-		"space":     "string:" + trustDomainKey + "=corp example",
-		"too long":  "string:" + trustDomainKey + "=" + strings.Repeat("a", 256),
+		"empty":        "string:" + trustDomainKey + "=",
+		"null":         trustDomainKey + "=null",
+		"number":       trustDomainKey + "=123",
+		"bool":         trustDomainKey + "=true",
+		"uppercase":    "string:" + trustDomainKey + "=Corp.example",
+		"scheme":       "string:" + trustDomainKey + "=spiffe://corp.example",
+		"port":         "string:" + trustDomainKey + "=corp.example:8443",
+		"space":        "string:" + trustDomainKey + "=corp example",
+		"too long":     "string:" + trustDomainKey + "=" + strings.Repeat("a", 256),
+		"trailing dot": "string:" + trustDomainKey + "=corp.",
+		"leading dot":  "string:" + trustDomainKey + "=.corp",
+		"two dots":     "string:" + trustDomainKey + "=co..rp",
+		"dot only":     "string:" + trustDomainKey + "=.",
 	}
 	for name, value := range cases {
 		t.Run(name, func(t *testing.T) {

@@ -12,10 +12,14 @@ import (
 // (SPIFFE-ID §2.3).
 const trustDomainMaxLen = 255
 
-// trustDomainPattern is the SPIFFE trust domain grammar (SPIFFE-ID §2.1):
+// trustDomainPattern is the SPIFFE trust domain alphabet (SPIFFE-ID §2.1):
 // lowercase ASCII letters, digits, dot, hyphen and underscore. It excludes a
 // scheme, a port, a path, user information, percent encoding and whitespace.
-var trustDomainPattern = regexp.MustCompile(`^[a-z0-9._-]+$`)
+// The signer also requires dot-separated labels that are not empty: no
+// leading or trailing dot and no two dots in a row. SPIFFE allows these
+// forms, but Go's x509 parser refuses a URI SAN host with an empty label, so
+// the signer could not issue such an ID (ADR-0009).
+var trustDomainPattern = regexp.MustCompile(`^[a-z0-9_-]+(\.[a-z0-9_-]+)*$`)
 
 // validateTrustDomain checks a trust domain against the SPIFFE grammar and the
 // 255-byte limit.
@@ -27,7 +31,8 @@ func validateTrustDomain(td string) error {
 		return fmt.Errorf("must be at most %d bytes, got %d", trustDomainMaxLen, len(td))
 	}
 	if !trustDomainPattern.MatchString(td) {
-		return errors.New("must contain only lowercase ASCII letters, digits, '.', '-' and '_' (no scheme, port, path or whitespace)")
+		return errors.New("must be labels of lowercase ASCII letters, digits, '-' and '_', separated by single dots, " +
+			"with no leading or trailing dot (no scheme, port, path or whitespace)")
 	}
 	return nil
 }

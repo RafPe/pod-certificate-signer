@@ -268,6 +268,9 @@ func TestTrustDomainValidation(t *testing.T) {
 		"Corp.example", "CORP", "spiffe://corp.example", "corp.example:8443", "corp.example/x",
 		" corp.example", "corp example", "corp.example\n", "corp\texample", "corp%2eexample",
 		"user@corp.example", "corp.éxample", "corp.example?", "corp.example#x",
+		// Empty dot-separated labels: Go refuses such a URI host when it
+		// parses the signed certificate.
+		"corp.", ".corp", "co..rp", ".", "..", "a.b..",
 	}
 	for _, td := range invalid {
 		err := (Options{TrustDomain: td}).Validate()
