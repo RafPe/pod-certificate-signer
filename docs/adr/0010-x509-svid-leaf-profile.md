@@ -149,6 +149,12 @@ in one major release make migration harder.
   denied. The API server validates the service account name of each
   PodCertificateRequest, also from a writer other than kubelet, so a request
   that the API server stores is not expected to reach this case.
+* Bad: with the flag on, a change of `--trust-domain` (ADR-0009) changes the
+  implicit ID of each workload without an effective `uris` key at its next
+  renewal, with no denial. A search for `uris` and `cn` values does not find
+  these workloads, so the trust-domain migration in `docs/configuration.md`
+  lists them, maps their old and new IDs, and includes them in the issuer
+  bindings, the canary and the rollback.
 * Neutral: a service-account SPIFFE ID names the account, not the pod. Each pod
   of the account gets the same ID. A workload that needs a pod identity
   requests the pod ID in `uris`.

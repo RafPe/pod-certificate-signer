@@ -389,10 +389,22 @@ flag value equal to `<fqdn>` changes no ID.
   unknown flag.
 
 **Migration.** When you set the flag to a value other than `<fqdn>` on an
-install that already issues SPIFFE IDs, a workload that requests the old ID is
-denied at its next renewal. This includes `spiffe://${cluster.fqdn}/...` values
-and a `cn` equal to an old ID. Its current certificate stays valid until it
-expires. Before you set the flag:
+install that already issues SPIFFE IDs, the next renewal of each workload with
+a SPIFFE ID has one of two results:
+
+- **Denied, stale explicit request.** A workload that requests the old ID in
+  `uris` or `cn`, in the projection or in the pod metadata, is denied. This
+  includes `spiffe://${cluster.fqdn}/...` values. The request gets a terminal
+  `Denied` condition. The value must change before the pod can renew.
+- **Reissued with a new ID, no denial.** With
+  [`--x509-svid-profile`](#x509-svid-profile), a workload without an effective
+  `uris` key gets the service-account ID of the new trust domain. It sets no
+  key, so a search for `uris` and `cn` values does not find it, and no
+  condition reports the change. A peer that authorizes only the old ID rejects
+  the new certificate.
+
+The current certificate stays valid until it expires in both cases. Before you
+set the flag:
 
 1. Check the name constraints of the signing CA and of every CA above it. A
    verifier accepts a URI SAN only with at least one match in each permitted
@@ -402,30 +414,40 @@ expires. Before you set the flag:
    new trust domain, or whose excluded list matches it, makes verifiers refuse
    the new leaves, although the signer signs them. Change the CA first, or use
    a second signer release with a suitable CA.
-2. Find the workloads that request a SPIFFE ID in `uris` or `cn`.
+2. Find the workloads with a SPIFFE ID: each `uris` or `cn` value with a
+   SPIFFE ID, in the projection and in the pod metadata, and, with
+   `--x509-svid-profile`, each projection of the signer without an effective
+   `uris` key. Each of the latter has the implicit ID
+   `spiffe://<old td>/ns/<ns>/sa/<sa>` now and
+   `spiffe://<new td>/ns/<ns>/sa/<sa>` after the change.
 3. Check whether another cluster or signer issues the same old ID, for example
    a second install with `cluster.local`. A verifier that accepts that ID
    during the move accepts both issuers.
-4. Map each old and new full ID to the CA and the trust bundle that may issue
-   it. With a second signer release, each trust domain has its own CA and its
+4. Map each old and new full ID, explicit and implicit, to the CA and the
+   trust bundle that may issue it. With a second signer release, each trust domain has its own CA and its
    own ClusterTrustBundle. Stage the trust bundle of the new signer in each
    verifier before the first workload moves.
 5. Configure each verifier to accept both full IDs, each with the bundle of
-   its issuer.
+   its issuer. This includes the implicit IDs: their workloads change ID at
+   renewal without an edit.
 6. Change the workload values and the signer together, or move the workloads
    to a second signer release. The annotation keys start with the signer name
    (`<signer name>-uris`, `<signer name>-cn` and the others), so they change
    with it. Rename each key together with the projected volume: the new signer
    denies an old key such as `example.org/signer-uris` as an unrecognized key.
-7. Move one client and one server first. Check that the new client connects
-   to an old server and an old client to the new server.
+7. Move one client and one server first, and include one workload with an
+   implicit ID if the profile is on. Check that the new client connects to an
+   old server and an old client to the new server, and read the mounted
+   certificate of the implicit-ID workload after its renewal.
 8. Remove the old ID from the verifiers after the last certificate with the old
    ID has expired.
 
-**Rollback.** Remove `signer.trust_domain` and restore the old workload values
-together. Keep both IDs in the verifiers until the last certificate with the new
-ID has expired. A Denied condition is terminal: recreate the pods whose
-requests were denied, so that the kubelet creates new requests.
+**Rollback.** Remove `signer.trust_domain` and restore the old explicit
+workload values together. A workload with an implicit profile ID gets the old
+ID back at its next renewal without an edit. Keep both IDs, explicit and
+implicit, in the verifiers until the last certificate with the new ID has
+expired. A Denied condition is terminal: recreate the pods whose requests were
+denied, so that the kubelet creates new requests.
 
 Give independent clusters different trust domains and different CAs. Two
 clusters with the same trust domain issue the same IDs when their workloads
