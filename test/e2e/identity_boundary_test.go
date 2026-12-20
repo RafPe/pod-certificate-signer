@@ -334,6 +334,21 @@ func defineCustomTrustDomainProfileTests() {
 			), "the trust domain must not change the default DNS SANs")
 		})
 
+		It("issues the pod SPIFFE ID under the trust domain", func() {
+			const podName = "pcs-td-pod-id"
+
+			By("creating a workload pod requesting its pod SPIFFE ID under the trust domain")
+			pod := applyCertTestPod(podName, map[string]string{
+				signerName + "-uris": "spiffe://" + customTrustDomain + "/ns/${pod.namespace}/pod/${pod.name}",
+			})
+
+			By("waiting for the PodCertificateRequest to be issued")
+			leaf := expectIssued(pod)[0]
+
+			Expect(uriStrings(leaf)).To(ConsistOf(
+				fmt.Sprintf("spiffe://%s/ns/%s/pod/%s", customTrustDomain, workloadNamespace, podName)))
+		})
+
 		It("denies the SPIFFE ID under the cluster FQDN", func() {
 			const podName = "pcs-td-old-id"
 

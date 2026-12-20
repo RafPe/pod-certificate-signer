@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -636,10 +637,30 @@ func TestChartRendersTrustDomain(t *testing.T) {
 			}
 		})
 	}
-	out := renderChart(t, "string:"+trustDomainKey+"=corp.example", "admissionPolicies.dnsSANValidation.enabled=true")
-	policy := out[strings.Index(out, "kind: ValidatingAdmissionPolicy\n"):]
-	if !strings.Contains(policy, "cluster.local") || strings.Contains(policy, "corp.example") {
-		t.Errorf("DNS SAN admission policy must use the cluster FQDN, not the trust domain:\n%s", policy)
+	out := renderChart(t, "signer.cluster_fqdn=e2e.internal", "string:"+trustDomainKey+"=corp.example",
+		"admissionPolicies.dnsSANValidation.enabled=true")
+	dec := utilyaml.NewYAMLOrJSONDecoder(strings.NewReader(out), 4096)
+	found := false
+	for {
+		var doc map[string]any
+		if err := dec.Decode(&doc); err != nil {
+			break
+		}
+		if doc["kind"] != "ValidatingAdmissionPolicy" {
+			continue
+		}
+		found = true
+		policy, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatalf("marshal policy: %v", err)
+		}
+		if !strings.Contains(string(policy), "e2e.internal") || strings.Contains(string(policy), "corp.example") ||
+			strings.Contains(string(policy), "cluster.local") {
+			t.Errorf("DNS SAN admission policy must use the cluster FQDN e2e.internal, not the trust domain:\n%s", policy)
+		}
+	}
+	if !found {
+		t.Fatalf("no ValidatingAdmissionPolicy in the rendered chart:\n%s", out)
 	}
 }
 
