@@ -291,3 +291,45 @@ func TestTrustDomainConflictsWithUnverifiedIdentities(t *testing.T) {
 		t.Errorf("Validate(unverified, no trust domain) = %v, want nil", err)
 	}
 }
+
+// A denial for an oversized requested value stays small: the quoted value is
+// bounded, and the message keeps the annotation name and the rule. These are
+// the inputs of the review (strict mode with a 255-byte trust domain, and a
+// duplicate long URI). The controller caps the final message as well.
+func TestDenialOfALongValueIsBounded(t *testing.T) {
+	long := "spiffe://a/" + strings.Repeat("x", 33000)
+	cases := []struct {
+		name  string
+		opts  Options
+		value string
+		rule  string
+	}{
+		{"strict, inherited", Options{RequireNamespacedIdentities: true}, "spiffe://a/" + strings.Repeat("x", 32200), "is not derived from a verified pod identity"},
+		{"strict, 255-byte trust domain", Options{RequireNamespacedIdentities: true, TrustDomain: strings.Repeat("a", 255)},
+			"spiffe://a/" + strings.Repeat("x", 32200), "is not derived from a verified pod identity"},
+		{"ordinary, trust domain", Options{TrustDomain: "corp.example"}, "spiffe://a/x," + long + "," + long, "is not derived from a verified pod identity"},
+		{"ordinary, unset", Options{}, long, "is not derived from a verified pod identity"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pcr, pod := dottedRequest("web", "prod", "api", map[string]string{testSignerName + "-uris": tc.value})
+			_, err := NewConfig(context.Background(), pcr, pod, testCSR(nil), tc.opts)
+			if err == nil {
+				t.Fatal("NewConfig() = nil, want a denial")
+			}
+			msg := err.Error()
+			if len(msg) > 4096 {
+				t.Errorf("denial is %d bytes, want at most 4096", len(msg))
+			}
+			wants := []string{`annotation "` + testSignerName + `-uris"`, tc.rule}
+			if !strings.HasPrefix(tc.value, "spiffe://a/x,") {
+				wants = append(wants, "bytes)") // the length marker of a cut value
+			}
+			for _, want := range wants {
+				if !strings.Contains(msg, want) {
+					t.Errorf("denial = %.300q..., want it to contain %q", msg, want)
+				}
+			}
+		})
+	}
+}

@@ -8,6 +8,8 @@ import (
 
 	certificatesv1 "k8s.io/api/certificates/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
+
+	"github.com/rafpe/kubernetes-podcertificate-signer/internal/outcome"
 )
 
 // interpolationPattern matches a ${...} placeholder.
@@ -50,13 +52,17 @@ func interpolate(value string, vars map[string]string, enabled bool) (string, er
 		return match
 	})
 	if len(unknown) > 0 {
-		return "", fmt.Errorf("unknown interpolation variable(s) %q", unknown)
+		quoted := make([]string, 0, len(unknown))
+		for _, name := range unknown {
+			quoted = append(quoted, outcome.QuoteValue(name))
+		}
+		return "", fmt.Errorf("unknown interpolation variable(s) [%s]", strings.Join(quoted, " "))
 	}
 	// Anything left over is an unterminated placeholder such as "${pod.name":
 	// none of the variable values can contain "${" (they are Kubernetes
 	// object names and UIDs).
 	if strings.Contains(result, "${") {
-		return "", fmt.Errorf("unterminated ${...} placeholder in %q", value)
+		return "", fmt.Errorf("unterminated ${...} placeholder in %s", outcome.QuoteValue(value))
 	}
 
 	return result, nil
@@ -215,7 +221,7 @@ func validateVerifiedIdentities(kind string, values []string, allowed map[string
 	}
 	for _, value := range values {
 		if _, ok := allowed[value]; !ok {
-			return fmt.Errorf("%s %q is not derived from a verified pod identity; build it from ${...} interpolation of verified fields, or start the controller with --allow-unverified-identities", kind, value)
+			return fmt.Errorf("%s %s is not derived from a verified pod identity; build it from ${...} interpolation of verified fields, or start the controller with --allow-unverified-identities", kind, outcome.QuoteValue(value))
 		}
 	}
 	return nil
@@ -229,11 +235,11 @@ func validateVerifiedIdentities(kind string, values []string, allowed map[string
 func validateDNSNames(names []string) error {
 	for _, name := range names {
 		if problems := validation.IsDNS1123Subdomain(name); len(problems) > 0 {
-			return fmt.Errorf("DNS name %q is invalid: %s", name, strings.Join(problems, "; "))
+			return fmt.Errorf("DNS name %s is invalid: %s", outcome.QuoteValue(name), strings.Join(problems, "; "))
 		}
 		for _, label := range strings.Split(name, ".") {
 			if problems := validation.IsDNS1123Label(label); len(problems) > 0 {
-				return fmt.Errorf("DNS name %q is invalid: label %q: %s", name, label, strings.Join(problems, "; "))
+				return fmt.Errorf("DNS name %s is invalid: label %s: %s", outcome.QuoteValue(name), outcome.QuoteValue(label), strings.Join(problems, "; "))
 			}
 		}
 	}

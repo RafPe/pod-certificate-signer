@@ -3,6 +3,7 @@ package controller
 import (
 	"crypto/x509"
 	"encoding/pem"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -69,6 +70,16 @@ var _ = Describe("PodCertificateRequest Controller with a trust domain", func() 
 			Expect(denied.Reason).To(Equal(string(outcome.InvalidUserConfig)))
 			Expect(denied.Message).To(ContainSubstring("is not derived from a verified pod identity"))
 		}
+	})
+
+	It("persists the Denied condition for a requested URI far over the condition message limit", func() {
+		long := "spiffe://a/" + strings.Repeat("x", 33000)
+		pcr := createPodAndRequest("td-long", testTrustDomainSignerName, map[string]string{uris: long})
+		denied := waitForCondition(pcr, certificatesv1.PodCertificateRequestConditionTypeDenied)
+		Expect(denied.Reason).To(Equal(string(outcome.InvalidUserConfig)))
+		Expect(len(denied.Message)).To(BeNumerically("<=", outcome.ConditionMessageMaxBytes))
+		Expect(denied.Message).To(ContainSubstring(`annotation "` + uris + `"`))
+		Expect(denied.Message).To(ContainSubstring("is not derived from a verified pod identity"))
 	})
 
 	It("keeps the old SPIFFE ID on the signer without a trust domain", func() {

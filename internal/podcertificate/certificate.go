@@ -114,7 +114,7 @@ func (c *Config) Validate() error {
 			return errors.New("common name or at least one subject alternative name is required")
 		}
 	} else if len(c.CommonName) > commonNameMaxLen {
-		return fmt.Errorf("common name %q exceeds the %d character limit", c.CommonName, commonNameMaxLen)
+		return fmt.Errorf("common name %s exceeds the %d character limit", outcome.QuoteValue(c.CommonName), commonNameMaxLen)
 	}
 	if c.Duration < MinDuration {
 		return fmt.Errorf("duration (%s) must be at least %s", c.Duration, MinDuration)

@@ -144,13 +144,7 @@ func (r *PodCertificateRequestReconciler) recordOutcome(
 	message string,
 ) (writeResult, error) {
 	conditionType, eventType := conditionFor(kind)
-	pcr.Status.Conditions = []metav1.Condition{{
-		Type:               conditionType,
-		Status:             metav1.ConditionTrue,
-		LastTransitionTime: metav1.Now(),
-		Reason:             string(reason),
-		Message:            message,
-	}}
+	pcr.Status.Conditions = []metav1.Condition{terminalCondition(kind, reason, message)}
 
 	result, err := r.updateStatusWithRetry(ctx, pcr)
 	if err != nil {
@@ -168,8 +162,23 @@ func (r *PodCertificateRequestReconciler) recordOutcome(
 	metrics.PodCertificateRequests.WithLabelValues(string(kind), string(reason)).Inc()
 	// The message is data, not a format: a denial carries the requester's own
 	// annotation text, and a % in it must reach the event verbatim.
-	r.EventRecorder.Eventf(pcr, nil, eventType, string(reason), eventAction, "%s", message)
+	r.EventRecorder.Eventf(pcr, nil, eventType, string(reason), eventAction, "%s", outcome.EventNote(message))
 	return writePersisted, nil
+}
+
+// terminalCondition returns the condition that records kind on a request. The
+// message is capped with outcome.ConditionMessage: a denial carries requester
+// text, and a message over the API limit would make the status write fail and
+// the controller retry a terminal outcome.
+func terminalCondition(kind outcome.Kind, reason outcome.ConditionReason, message string) metav1.Condition {
+	conditionType, _ := conditionFor(kind)
+	return metav1.Condition{
+		Type:               conditionType,
+		Status:             metav1.ConditionTrue,
+		LastTransitionTime: metav1.Now(),
+		Reason:             string(reason),
+		Message:            outcome.ConditionMessage(message),
+	}
 }
 
 // updateStatusWithRetry writes the PodCertificateRequest status, retrying on a

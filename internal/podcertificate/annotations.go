@@ -295,9 +295,9 @@ func (r *annotationResolver) checkIdentities(kind, field string, values []string
 			continue
 		}
 		if _, ok := r.short[value]; ok {
-			return fmt.Errorf("%s %q is a short name, and --require-namespaced-identities denies it; %s", kind, value, r.namespacedHint(field))
+			return fmt.Errorf("%s %s is a short name, and --require-namespaced-identities denies it; %s", kind, outcome.QuoteValue(value), r.namespacedHint(field))
 		}
-		return fmt.Errorf("%s %q is not derived from a verified pod identity; %s", kind, value, r.namespacedHint(field))
+		return fmt.Errorf("%s %s is not derived from a verified pod identity; %s", kind, outcome.QuoteValue(value), r.namespacedHint(field))
 	}
 	return nil
 }
@@ -425,7 +425,7 @@ func (r *annotationResolver) noSANHint() string {
 
 // eventNoteMaxBytes is the Kubernetes limit for the note of an events.k8s.io/v1
 // Event. A notice message becomes such a note.
-const eventNoteMaxBytes = 1024
+const eventNoteMaxBytes = outcome.EventNoteMaxBytes
 
 // shortNoticeMaxNames bounds how many names the deprecation notice lists.
 const shortNoticeMaxNames = 5
@@ -480,13 +480,8 @@ func (r *annotationResolver) shortIdentityNotice(config *Config) (Notice, bool) 
 }
 
 // truncateBytes cuts s to at most limit bytes, ending with "..." when it cuts.
-// The names in a notice are ASCII DNS names, so a byte cut does not split a
-// character.
 func truncateBytes(s string, limit int) string {
-	if len(s) <= limit {
-		return s
-	}
-	return s[:limit-3] + "..."
+	return outcome.TruncateMessage(s, limit)
 }
 
 // errUnverifiedIPSAN states the one IP SAN policy: an IP has no verified
@@ -599,7 +594,7 @@ func (r *annotationResolver) duration(suffix AnnotationSuffix, def time.Duration
 	*field = source
 	d, err := time.ParseDuration(value)
 	if err != nil {
-		return 0, r.annotationError(suffix, fmt.Errorf("invalid duration %q: %w", value, err))
+		return 0, r.annotationError(suffix, fmt.Errorf("invalid duration %s: %w", outcome.QuoteValue(value), err))
 	}
 	return d, nil
 }
@@ -626,7 +621,7 @@ func parseEKU(value string) ([]x509.ExtKeyUsage, error) {
 		case "server":
 			usages = append(usages, x509.ExtKeyUsageServerAuth)
 		default:
-			return nil, fmt.Errorf("unknown extended key usage %q (valid: client, server)", token)
+			return nil, fmt.Errorf("unknown extended key usage %s (valid: client, server)", outcome.QuoteValue(token))
 		}
 	}
 
@@ -644,7 +639,7 @@ func parseIPs(value string) ([]net.IP, error) {
 	for _, ipStr := range ipStrings {
 		ip := net.ParseIP(ipStr)
 		if ip == nil {
-			return nil, fmt.Errorf("invalid IP address %q", ipStr)
+			return nil, fmt.Errorf("invalid IP address %s", outcome.QuoteValue(ipStr))
 		}
 		ips = append(ips, ip)
 	}
@@ -663,10 +658,10 @@ func parseURIs(value string) ([]*url.URL, error) {
 	for _, uriStr := range uriStrings {
 		uri, err := url.Parse(uriStr)
 		if err != nil {
-			return nil, fmt.Errorf("invalid URI %q: %w", uriStr, err)
+			return nil, fmt.Errorf("invalid URI %s: %w", outcome.QuoteValue(uriStr), err)
 		}
 		if uri.Scheme == "" {
-			return nil, fmt.Errorf("invalid URI %q: missing scheme", uriStr)
+			return nil, fmt.Errorf("invalid URI %s: missing scheme", outcome.QuoteValue(uriStr))
 		}
 		uris = append(uris, uri)
 	}
