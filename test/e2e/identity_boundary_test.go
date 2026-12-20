@@ -296,6 +296,60 @@ func defineCustomClusterFQDNProfileTests() {
 	})
 }
 
+// customTrustDomain is the SPIFFE trust domain that the profile below sets
+// apart from the cluster FQDN (ADR-0009).
+const customTrustDomain = "corp.example"
+
+// customTrustDomainInstallArgs is the custom-cluster-fqdn profile with
+// signer.trust_domain set.
+var customTrustDomainInstallArgs = customClusterFQDNInstallArgs +
+	" --set signer.trust_domain=" + customTrustDomain
+
+// defineCustomTrustDomainProfileTests proves that signer.trust_domain moves
+// both SPIFFE IDs to the trust domain, denies the old ID, and leaves the DNS
+// names under the cluster FQDN. It is declared after custom-cluster-fqdn and
+// before chart-defaults, whose install removes the value.
+func defineCustomTrustDomainProfileTests() {
+	Context("Install profile: custom-trust-domain", func() {
+		BeforeAll(func() {
+			installProfile(customTrustDomainInstallArgs)
+		})
+
+		It("issues the SPIFFE ID under the trust domain and the DNS names under the cluster FQDN", func() {
+			const podName = "pcs-td-issued"
+
+			By("creating a workload pod requesting its service-account SPIFFE ID under the trust domain")
+			pod := applyCertTestPod(podName, map[string]string{
+				signerName + "-uris": "spiffe://" + customTrustDomain + "/ns/${pod.namespace}/sa/${pod.serviceAccountName}",
+			})
+
+			By("waiting for the PodCertificateRequest to be issued")
+			leaf := expectIssued(pod)[0]
+
+			Expect(uriStrings(leaf)).To(ConsistOf(
+				fmt.Sprintf("spiffe://%s/ns/%s/sa/default", customTrustDomain, workloadNamespace)))
+			Expect(leaf.DNSNames).To(ConsistOf(
+				fmt.Sprintf("%s.%s.pod.%s", podName, workloadNamespace, customClusterFQDN),
+				fmt.Sprintf("%s.%s.svc.%s", podName, workloadNamespace, customClusterFQDN),
+			), "the trust domain must not change the default DNS SANs")
+		})
+
+		It("denies the SPIFFE ID under the cluster FQDN", func() {
+			const podName = "pcs-td-old-id"
+
+			By("creating a workload pod requesting the SPIFFE ID that earlier releases issued")
+			pod := applyCertTestPod(podName, map[string]string{
+				signerName + "-uris": "spiffe://${cluster.fqdn}/ns/${pod.namespace}/sa/${pod.serviceAccountName}",
+			})
+
+			By("waiting for the PodCertificateRequest to be denied")
+			denial := expectDenied(pod, certificatesv1.PodCertificateRequestConditionInvalidUserConfig)
+			Expect(denial.Message).To(ContainSubstring("spiffe://" + customClusterFQDN + "/ns/"))
+			expectOwnershipDenial(denial)
+		})
+	})
+}
+
 // refusedIdentityPattern extracts the value the allowlist refused from a
 // denial message, which quotes it:
 //

@@ -444,6 +444,9 @@ var _ = Describe("Manager", Ordered, Serial, func() {
 	// chart-defaults install that follows resets the suffix. See
 	// identity_boundary_test.go for why it is worth its own rollout.
 	defineCustomClusterFQDNProfileTests()
+	// custom-cluster-fqdn with signer.trust_domain set (ADR-0009). The
+	// chart-defaults install that follows removes the value.
+	defineCustomTrustDomainProfileTests()
 	defineChartDefaultsProfileTests()
 	// The chart defaults with the audit record off. The interpolation-disabled
 	// install that follows sets it back on. See audit_record_test.go.
