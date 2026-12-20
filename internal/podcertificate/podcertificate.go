@@ -209,21 +209,8 @@ func NewConfig(
 		return nil, err
 	}
 	config.Sources = resolver.sources
-	// The profile checks the final leaf before the strict SAN check, so a
-	// denial names the profile rule that the request breaks (ADR-0010).
-	if opts.X509SVIDProfile {
-		if err := checkX509SVIDLeaf(config); err != nil {
-			return nil, err
-		}
-	}
-	// With RequireNamespacedIdentities, a certificate must carry at least one
-	// SAN. A certificate with only a common name invites a common-name host
-	// name check, and the flag exists to stop names that are not bound to a
-	// namespace from reaching such a check (ADR-0008).
-	if opts.RequireNamespacedIdentities && !opts.AllowUnverifiedIdentities &&
-		len(config.DNSNames) == 0 && len(config.URIs) == 0 && len(config.IPAddresses) == 0 {
-		return nil, errors.New("--require-namespaced-identities requires at least one DNS or URI SAN, and the request has none; " +
-			resolver.noSANHint())
+	if err := resolver.finalChecks(config); err != nil {
+		return nil, err
 	}
 	if err := config.Validate(); err != nil {
 		// A denial is all the requester sees, so it carries any notice that
@@ -248,4 +235,27 @@ func defaultExtKeyUsage(opts Options) []x509.ExtKeyUsage {
 		return x509SVIDExtKeyUsage()
 	}
 	return []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+}
+
+// finalChecks holds the resolved configuration to the X.509-SVID profile and
+// then to the SAN rule of RequireNamespacedIdentities. The profile check comes
+// first, so a configuration that breaks both gets the profile denial
+// (ADR-0010).
+func (r *annotationResolver) finalChecks(config *Config) error {
+	opts := r.opts
+	if opts.X509SVIDProfile {
+		if err := checkX509SVIDLeaf(config); err != nil {
+			return err
+		}
+	}
+	// With RequireNamespacedIdentities, a certificate must carry at least one
+	// SAN. A certificate with only a common name invites a common-name host
+	// name check, and the flag exists to stop names that are not bound to a
+	// namespace from reaching such a check (ADR-0008).
+	if opts.RequireNamespacedIdentities && !opts.AllowUnverifiedIdentities &&
+		len(config.DNSNames) == 0 && len(config.URIs) == 0 && len(config.IPAddresses) == 0 {
+		return errors.New("--require-namespaced-identities requires at least one DNS or URI SAN, and the request has none; " +
+			r.noSANHint())
+	}
+	return nil
 }

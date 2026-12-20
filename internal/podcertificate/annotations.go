@@ -288,11 +288,12 @@ func (r *annotationResolver) checkIdentities(kind, field string, values []string
 		return nil
 	}
 	if !r.opts.RequireNamespacedIdentities {
-		if r.opts.TrustDomain == "" {
+		if r.opts.TrustDomain == "" && !r.opts.X509SVIDProfile {
 			return validateVerifiedIdentities(kind, values, r.verified)
 		}
-		// --trust-domain cannot be combined with --allow-unverified-identities,
-		// so the denial does not advise that flag (ADR-0009).
+		// --trust-domain and --x509-svid-profile cannot be combined with
+		// --allow-unverified-identities, so the denial does not advise that
+		// flag (ADR-0009, ADR-0010).
 		for _, value := range values {
 			if _, ok := r.verified[value]; !ok {
 				return fmt.Errorf("%s is not derived from a verified pod identity: %s; %s", kind, outcome.QuoteValue(value), r.trustDomainAdvice(field))
@@ -411,7 +412,7 @@ func (r *annotationResolver) namespacedHint(field string) string {
 }
 
 // trustDomainAdvice is the advice of an ordinary-mode denial when
-// --trust-domain is set. For the uris field it proposes the SPIFFE IDs of the
+// --trust-domain or --x509-svid-profile is set. For the uris field it proposes the SPIFFE IDs of the
 // request. It proposes ${...} placeholders only while interpolation is on.
 func (r *annotationResolver) trustDomainAdvice(field string) string {
 	if field == fieldURIs {
@@ -525,6 +526,9 @@ var (
 	// errTrustDomainIPSAN does not advise --allow-unverified-identities,
 	// which cannot be combined with --trust-domain (ADR-0009).
 	errTrustDomainIPSAN = errors.New("IP SANs are not derived from a verified pod identity and are denied; a signer with --trust-domain set issues no IP SAN")
+	// errX509SVIDIPSAN does not advise --allow-unverified-identities, which
+	// cannot be combined with --x509-svid-profile (ADR-0010).
+	errX509SVIDIPSAN = errors.New("IP SANs are not derived from a verified pod identity and are denied; a signer with --x509-svid-profile issues no IP SAN")
 )
 
 // ipSANDenial returns the IP SAN denial for the configured flags.
@@ -534,6 +538,8 @@ func (r *annotationResolver) ipSANDenial() error {
 		return errNamespacedIPSAN
 	case r.opts.TrustDomain != "":
 		return errTrustDomainIPSAN
+	case r.opts.X509SVIDProfile:
+		return errX509SVIDIPSAN
 	}
 	return errUnverifiedIPSAN
 }
@@ -610,6 +616,11 @@ func (r *annotationResolver) uris() ([]*url.URL, error) {
 		return nil, nil
 	}
 	r.sources.URIs = source
+	if r.opts.X509SVIDProfile {
+		if err := checkX509SVIDURITokens(splitAndTrim(value)); err != nil {
+			return nil, r.annotationError(AnnotationSuffixURIs, err)
+		}
+	}
 	parsed, err := parseURIs(value)
 	if err != nil {
 		return nil, r.annotationError(AnnotationSuffixURIs, err)

@@ -7,6 +7,8 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+
+	"github.com/rafpe/kubernetes-podcertificate-signer/internal/outcome"
 )
 
 // spiffeIDMaxLen is the SPIFFE limit for a SPIFFE ID, in bytes (SPIFFE-ID
@@ -66,7 +68,7 @@ func validateSPIFFEIDWithPath(u *url.URL) error {
 		return fmt.Errorf("it is longer than %d bytes", spiffeIDMaxLen)
 	}
 	if err := validateTrustDomain(u.Host); err != nil {
-		return fmt.Errorf("trust domain %q: %w", u.Host, err)
+		return fmt.Errorf("trust domain %s: %w", outcome.QuoteValue(u.Host), err)
 	}
 	path := u.EscapedPath()
 	if path == "" || path == "/" {
@@ -74,7 +76,21 @@ func validateSPIFFEIDWithPath(u *url.URL) error {
 	}
 	for _, segment := range strings.Split(strings.TrimPrefix(path, "/"), "/") {
 		if segment == "" || segment == "." || segment == ".." || !spiffePathSegmentPattern.MatchString(segment) {
-			return fmt.Errorf("path segment %q is empty, a dot segment, or holds a character other than letters, digits, '.', '-' and '_'", segment)
+			return fmt.Errorf("path segment %s is empty, a dot segment, or holds a character other than letters, digits, '.', '-' and '_'",
+				outcome.QuoteValue(segment))
+		}
+	}
+	return nil
+}
+
+// checkX509SVIDURITokens checks the requested URI tokens before the parse.
+// url.Parse drops an empty fragment ("#" at the end), so the profile looks for
+// the delimiter in each expanded, trimmed token.
+func checkX509SVIDURITokens(tokens []string) error {
+	for _, token := range tokens {
+		if strings.Contains(token, "#") {
+			return fmt.Errorf("--x509-svid-profile allows only a SPIFFE ID with a path (spiffe://<trust domain>/<path>) "+
+				"in the URI SAN, and the value holds %s, which is not one: it has a fragment", outcome.QuoteValue(token))
 		}
 	}
 	return nil
@@ -89,7 +105,7 @@ func checkX509SVIDURIs(subject string, uris []*url.URL) error {
 		for _, u := range uris {
 			s := u.String()
 			if _, dup := seen[s]; dup {
-				return fmt.Errorf("--x509-svid-profile allows exactly one URI SAN, and %s repeats %q", subject, s)
+				return fmt.Errorf("--x509-svid-profile allows exactly one URI SAN, and %s repeats %s", subject, outcome.QuoteValue(s))
 			}
 			seen[s] = struct{}{}
 		}
@@ -97,7 +113,7 @@ func checkX509SVIDURIs(subject string, uris []*url.URL) error {
 	}
 	if err := validateSPIFFEIDWithPath(uris[0]); err != nil {
 		return fmt.Errorf("--x509-svid-profile allows only a SPIFFE ID with a path (spiffe://<trust domain>/<path>) "+
-			"in the URI SAN, and %q is not one: %w", uris[0].String(), err)
+			"in the URI SAN, and %s holds %s, which is not one: %w", subject, outcome.QuoteValue(uris[0].String()), err)
 	}
 	return nil
 }
@@ -123,8 +139,14 @@ func checkX509SVIDLeaf(c *Config) error {
 func (r *annotationResolver) x509SVIDDefaultURI() ([]*url.URL, error) {
 	id, ok := ServiceAccountSPIFFEID(r.pcr, r.opts)
 	if !ok {
+		advice := "the request names no pod either, so it has no SPIFFE ID"
+		for _, c := range spiffeIDCandidates(r.pcr, r.opts.EffectiveTrustDomain()) {
+			if c.Kind == spiffeKindPod {
+				advice = "request the SPIFFE ID of the pod, " + c.String() + ", in the uris annotation"
+			}
+		}
 		return nil, errors.New("--x509-svid-profile adds the service-account SPIFFE ID when the uris annotation is absent, " +
-			"and the request has no service account name; request the SPIFFE ID of the pod in the uris annotation")
+			"and the request has no service account name; " + advice)
 	}
 	u, err := url.Parse(id)
 	if err != nil {

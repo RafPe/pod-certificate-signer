@@ -157,8 +157,12 @@ func TestX509SVIDProfileAcceptsOneCandidate(t *testing.T) {
 			if err != nil {
 				t.Fatalf("strict=%v uris=%q: NewConfig: %v", strict, uri, err)
 			}
-			if len(config.URIs) != 1 || config.Sources.URIs != SourcePCR {
-				t.Errorf("strict=%v uris=%q: URIs %v source %q, want one URI from the request", strict, uri, config.URIs, config.Sources.URIs)
+			// The exact URI: a substitution of the account ID for a
+			// requested pod ID must fail.
+			want := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(uri,
+				"${pod.namespace}", "prod"), "${pod.serviceAccountName}", "api"))
+			if got := uriList(config.URIs); !reflect.DeepEqual(got, []string{want}) || config.Sources.URIs != SourcePCR {
+				t.Errorf("strict=%v uris=%q: URIs %v source %q, want [%s] from the request", strict, uri, got, config.Sources.URIs, want)
 			}
 		}
 	}
@@ -346,5 +350,118 @@ func TestX509SVIDProfileConflictsWithUnverifiedIdentities(t *testing.T) {
 		if err := opts.Validate(); err != nil {
 			t.Errorf("Validate(%+v) = %v, want nil", opts, err)
 		}
+	}
+}
+
+// A requested URI that ends in an empty fragment ("#") is denied under the
+// profile. url.Parse drops the empty fragment, so the check reads the token
+// before the parse. Without the profile, the legacy parse stays.
+func TestX509SVIDProfileDeniesEmptyFragment(t *testing.T) {
+	for _, strict := range strictModes {
+		opts := Options{TrustDomain: "corp.example", RequireNamespacedIdentities: strict}
+		for _, value := range []string{"spiffe://corp.example/ns/prod/sa/api#", " spiffe://corp.example/ns/prod/sa/api# "} {
+			config, err := profileRequest(t, "web", "api", map[string]string{"-uris": value}, opts)
+			requireDenial(t, config, err, `annotation "`+testSignerName+`-uris": --x509-svid-profile allows only a SPIFFE ID with a path`)
+			requireDenial(t, config, err, "fragment")
+		}
+		pcr, pod := dottedRequest("web", "prod", "api", map[string]string{testSignerName + "-uris": "spiffe://corp.example/ns/prod/sa/api#"})
+		config, err := NewConfig(context.Background(), pcr, pod, testCSR(nil), opts)
+		if err != nil {
+			t.Fatalf("strict=%v: NewConfig without the profile: %v", strict, err)
+		}
+		if got := uriList(config.URIs); !reflect.DeepEqual(got, []string{"spiffe://corp.example/ns/prod/sa/api"}) {
+			t.Errorf("strict=%v: URIs = %v without the profile, want the legacy parse", strict, got)
+		}
+	}
+}
+
+// The profile denials quote a requested URI with a bounded length, so the
+// denial stays far below the 32,768-byte condition limit and still names the
+// annotation and the rule. The input is that of the review.
+func TestX509SVIDProfileBoundsQuotedURIs(t *testing.T) {
+	long := "spiffe://a/" + strings.Repeat("x", 33000)
+	for _, tc := range []struct{ name, value, rule string }{
+		{"repeated long URI", "spiffe://a/x," + long + "," + long, "--x509-svid-profile allows exactly one URI SAN, and the value repeats"},
+		{"long URI that is not a SPIFFE ID", "https://" + strings.Repeat("x", 33000) + "/p", "--x509-svid-profile allows only a SPIFFE ID with a path"},
+		{"long invalid path segment", "spiffe://a/" + strings.Repeat("%25", 11000), "--x509-svid-profile allows only a SPIFFE ID with a path"},
+		{"long trust domain", "spiffe://" + strings.Repeat("A", 33000) + "/p", "--x509-svid-profile allows only a SPIFFE ID with a path"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config, err := profileRequest(t, "web", "api", map[string]string{"-uris": tc.value}, Options{})
+			requireDenial(t, config, err, `annotation "`+testSignerName+`-uris": `+tc.rule)
+			if n := len(err.Error()); n > 4096 {
+				t.Errorf("denial is %d bytes, want at most 4096", n)
+			}
+		})
+	}
+}
+
+// With the profile on and no trust domain, an ordinary-mode denial does not
+// advise --allow-unverified-identities, which cannot be combined with the
+// profile, and does not propose a placeholder while interpolation is off.
+func TestX509SVIDProfileDenialAdvice(t *testing.T) {
+	for _, interpolation := range []bool{true, false} {
+		opts := Options{EnableInterpolation: interpolation}
+		for _, tc := range []struct{ suffix, value, want string }{
+			{"-uris", "spiffe://cluster.local/ns/prod/sa/other", "the SPIFFE IDs of this pod are "},
+			{"-cn", "other.example", "is not derived from a verified pod identity"},
+			{"-san", "other.example", "is not derived from a verified pod identity"},
+			{"-ip-san", "10.0.0.1", "IP SANs are not derived from a verified pod identity"},
+		} {
+			config, err := profileRequest(t, "web", "api", map[string]string{tc.suffix: tc.value}, opts)
+			requireDenial(t, config, err, tc.want)
+			if strings.Contains(err.Error(), "--allow-unverified-identities") {
+				t.Errorf("interpolation=%v %s: denial %q advises --allow-unverified-identities", interpolation, tc.suffix, err)
+			}
+			if !interpolation && strings.Contains(err.Error(), "${") {
+				t.Errorf("interpolation=%v %s: denial %q proposes a placeholder", interpolation, tc.suffix, err)
+			}
+		}
+		config, err := profileRequest(t, "web", "api", map[string]string{"-uris": "spiffe://cluster.local/ns/prod/sa/other"}, opts)
+		if interpolation {
+			requireDenial(t, config, err, "spiffe://${cluster.fqdn}/ns/${pod.namespace}/sa/${pod.serviceAccountName}")
+		} else {
+			requireDenial(t, config, err, "spiffe://cluster.local/ns/prod/sa/api or spiffe://cluster.local/ns/prod/pod/web")
+		}
+	}
+}
+
+// The denial for a request without a service account name proposes the pod
+// ID only when the request has a pod candidate.
+func TestX509SVIDProfileNoServiceAccountHint(t *testing.T) {
+	config, err := profileRequest(t, "web", "", nil, Options{})
+	requireDenial(t, config, err, "request the SPIFFE ID of the pod, spiffe://cluster.local/ns/prod/pod/web, in the uris annotation")
+
+	r := testResolverWith("", "prod", "", Options{X509SVIDProfile: true})
+	_, err = r.x509SVIDDefaultURI()
+	requireDenial(t, nil, err, "the request names no pod either, so it has no SPIFFE ID")
+	if strings.Contains(err.Error(), "SPIFFE ID of the pod,") {
+		t.Errorf("denial %q proposes a pod ID that does not exist", err)
+	}
+}
+
+// The final checks of NewConfig run the profile check before the strict SAN
+// check. A resolved configuration without a SAN, under both flags, gets the
+// profile denial.
+func TestFinalChecksProfileBeforeStrictSAN(t *testing.T) {
+	r := testResolverWith("web", "prod", "api", Options{X509SVIDProfile: true, RequireNamespacedIdentities: true})
+	err := r.finalChecks(&Config{ExtKeyUsage: x509SVIDExtKeyUsage()})
+	requireDenial(t, nil, err, "--x509-svid-profile allows exactly one URI SAN, and the certificate has 0")
+	if strings.Contains(err.Error(), "--require-namespaced-identities") {
+		t.Errorf("denial %q names the strict SAN check, want the profile rule", err)
+	}
+
+	r = testResolverWith("web", "prod", "api", Options{RequireNamespacedIdentities: true})
+	err = r.finalChecks(&Config{})
+	requireDenial(t, nil, err, "--require-namespaced-identities requires at least one DNS or URI SAN")
+}
+
+// A generated service-account ID that is not a valid SPIFFE ID with a path
+// is denied through NewConfig by the final profile check. The API server does
+// not admit such a name; the request here is synthetic.
+func TestX509SVIDProfileDeniesInvalidGeneratedID(t *testing.T) {
+	for _, strict := range strictModes {
+		config, err := profileRequest(t, strings.Repeat("a", 64), "api.%2F", nil, Options{RequireNamespacedIdentities: strict})
+		requireDenial(t, config, err, "--x509-svid-profile allows only a SPIFFE ID with a path (spiffe://<trust domain>/<path>) in the URI SAN, and the certificate holds")
 	}
 }

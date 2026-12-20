@@ -37,6 +37,7 @@ func TestDeniedConditionIsValidForLongInputs(t *testing.T) {
 			"spiffe://a/" + strings.Repeat("x", 32200)},
 		{"ordinary, trust domain, duplicate long URI", podcertificate.Options{TrustDomain: "corp.example"}, "spiffe://a/x," + long + "," + long},
 		{"ordinary, long URI", podcertificate.Options{}, long},
+		{"ordinary, profile, duplicate long URI", podcertificate.Options{X509SVIDProfile: true}, "spiffe://a/x," + long + "," + long},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -56,6 +57,11 @@ func TestDeniedConditionIsValidForLongInputs(t *testing.T) {
 			_, err = podcertificate.NewConfig(context.Background(), pcr, pod, parsed, tc.opts)
 			if err == nil {
 				t.Fatal("NewConfig() = nil, want a denial")
+			}
+			if tc.opts.X509SVIDProfile && len(err.Error()) > outcome.ConditionMessageMaxBytes {
+				// The profile bounds its quoted values, so its denial fits
+				// without the cap.
+				t.Errorf("profile denial is %d bytes, want at most %d before the cap", len(err.Error()), outcome.ConditionMessageMaxBytes)
 			}
 			cond := terminalCondition(outcome.Denied, outcome.InvalidUserConfig, err.Error())
 			if errs := metav1validation.ValidateConditions([]metav1.Condition{cond}, field.NewPath("status", "conditions")); len(errs) != 0 {
