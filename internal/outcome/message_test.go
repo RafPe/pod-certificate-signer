@@ -1,6 +1,7 @@
 package outcome
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -48,5 +49,33 @@ func TestQuoteValue(t *testing.T) {
 	}
 	if !strings.HasPrefix(got, `"spiffe://a/xxx`) || !strings.Contains(got, "33011 bytes") {
 		t.Errorf("QuoteValue(long) = %s, want the start of the value and its length", got)
+	}
+}
+
+// QuoteValue bounds the escaped text, not only the raw value: a control
+// byte escapes to four bytes, so 256 of them would fill an Event note. A cut
+// never splits an escape sequence, so the excerpt still unquotes.
+func TestQuoteValueBoundsTheEscapedExcerpt(t *testing.T) {
+	for _, v := range []string{
+		strings.Repeat("\x01", 256),
+		strings.Repeat("\u00a0", 300),
+		strings.Repeat("\xff", 300),
+		strings.Repeat("\"\\", 200),
+	} {
+		got := QuoteValue(v)
+		quoted, err := strconv.QuotedPrefix(got)
+		if err != nil {
+			t.Fatalf("QuoteValue(%d bytes) = %s: no quoted prefix: %v", len(v), got, err)
+		}
+		if len(quoted) > QuotedValueMaxBytes+2 {
+			t.Errorf("QuoteValue(%d bytes) quotes %d bytes, want at most %d", len(v), len(quoted), QuotedValueMaxBytes+2)
+		}
+		excerpt, err := strconv.Unquote(quoted)
+		if err != nil || !strings.HasPrefix(v, excerpt) {
+			t.Errorf("QuoteValue(%d bytes) = %s: excerpt does not unquote to a prefix of the value (err %v)", len(v), got, err)
+		}
+		if want := strconv.Itoa(len(v)) + " bytes)"; !strings.HasSuffix(got, want) {
+			t.Errorf("QuoteValue(%d bytes) = %s, want the full length %q", len(v), got, want)
+		}
 	}
 }

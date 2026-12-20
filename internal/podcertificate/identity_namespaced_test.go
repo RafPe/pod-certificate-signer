@@ -122,7 +122,7 @@ func TestDottedShortFormsDeniedOnEveryPath(t *testing.T) {
 func TestDottedServiceAccountDeniesTheWholeRequest(t *testing.T) {
 	config, err := buildConfig(t, pathRequest, "web", "prod", "team.api", "-san",
 		"${pod.name}.${pod.namespace}.svc,${pod.serviceAccountName}.${pod.namespace}", Options{})
-	requireDenial(t, config, err, `"team.api.prod" `+reasonNotVerified)
+	requireDenial(t, config, err, reasonNotVerified+`: "team.api.prod"`)
 }
 
 // With --require-namespaced-identities, every short form is denied for every

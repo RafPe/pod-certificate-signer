@@ -274,11 +274,14 @@ comparison. IP SANs are denied before parsing. With the flag on, the SAN
 presence check runs after all fields are selected.
 
 **Denial reasons.** With the flag off: `... is not derived from a verified pod
-identity; build it from ${...} interpolation of verified fields, or start the
-controller with --allow-unverified-identities`. With the flag on: `... is a
-short name, and --require-namespaced-identities denies it; ...` for a short
-spelling of the request, and `... is not derived from a verified pod identity;
-...` for other values. Each flag-on reason names the field to replace or
+identity: "<value>"; build it from ${...} interpolation of verified fields, or
+start the controller with --allow-unverified-identities`. With the flag on:
+`... is a short name, and --require-namespaced-identities denies it: "<value>";
+...` for a short spelling of the request, and `... is not derived from a
+verified pod identity: "<value>"; ...` for other values. Each denial names the
+annotation and the rule before it quotes the requested value. A quoted value
+holds at most 256 bytes of escaped text, followed by its full length when it is
+cut. Each flag-on reason names the field to replace or
 remove. It suggests `${...}` values when interpolation is on, and the resolved
 values of the request when it is off.
 

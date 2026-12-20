@@ -368,13 +368,13 @@ func defineCustomTrustDomainProfileTests() {
 // refusedIdentityPattern extracts the value the allowlist refused from a
 // denial message, which quotes it:
 //
-//	common name "x.example.org" is not derived from a verified pod identity; ...
+//	common name is not derived from a verified pod identity: "x.example.org"; ...
 //
 // The value has to be read out rather than searched for in the whole message:
 // the message continues with advice that itself mentions ${...} interpolation,
 // so "the message contains no placeholder" is not a statement anything can
 // satisfy. What matters is that the *refused value* carries none.
-var refusedIdentityPattern = regexp.MustCompile(`"([^"]*)" is not derived from a verified pod identity`)
+var refusedIdentityPattern = regexp.MustCompile(`is not derived from a verified pod identity: "([^"]*)"`)
 
 // expectOwnershipDenial asserts that a denial was the identity allowlist
 // refusing a resolved value, and not one of the layers in front of it.

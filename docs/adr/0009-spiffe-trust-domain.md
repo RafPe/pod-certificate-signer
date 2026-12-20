@@ -87,8 +87,13 @@ Add an optional flag `--trust-domain` and the Helm value `signer.trust_domain`.
   domain set and strict mode off, a denial lists the SPIFFE IDs of the request
   for the `uris` field. No denial advises `--allow-unverified-identities`
   while the trust domain is set.
-- **Message size.** A denial quotes at most 256 bytes of a requested value,
-  with its full length. The controller caps every condition message at the
+- **Message size.** A denial names the annotation and the rule before it
+  quotes the requested value. The quote holds at most 256 bytes of escaped
+  text, cut after a whole escape sequence and followed by the full length of
+  the value. A parser cause does not repeat the value: a URI denial keeps the
+  `url.Error` cause without its copy of the input, cut at 128 bytes, and a
+  duration denial states the rule without the `time` package error. The
+  controller caps every condition message at the
   32,768-byte API limit (`outcome.ConditionMessage`) and every event note at
   1,024 bytes (`outcome.EventNote`), so a long value cannot make the status
   write of a terminal denial fail.

@@ -295,7 +295,7 @@ func (r *annotationResolver) checkIdentities(kind, field string, values []string
 		// so the denial does not advise that flag (ADR-0009).
 		for _, value := range values {
 			if _, ok := r.verified[value]; !ok {
-				return fmt.Errorf("%s %s is not derived from a verified pod identity; %s", kind, outcome.QuoteValue(value), r.trustDomainAdvice(field))
+				return fmt.Errorf("%s is not derived from a verified pod identity: %s; %s", kind, outcome.QuoteValue(value), r.trustDomainAdvice(field))
 			}
 		}
 		return nil
@@ -305,9 +305,9 @@ func (r *annotationResolver) checkIdentities(kind, field string, values []string
 			continue
 		}
 		if _, ok := r.short[value]; ok {
-			return fmt.Errorf("%s %s is a short name, and --require-namespaced-identities denies it; %s", kind, outcome.QuoteValue(value), r.namespacedHint(field))
+			return fmt.Errorf("%s is a short name, and --require-namespaced-identities denies it: %s; %s", kind, outcome.QuoteValue(value), r.namespacedHint(field))
 		}
-		return fmt.Errorf("%s %s is not derived from a verified pod identity; %s", kind, outcome.QuoteValue(value), r.namespacedHint(field))
+		return fmt.Errorf("%s is not derived from a verified pod identity: %s; %s", kind, outcome.QuoteValue(value), r.namespacedHint(field))
 	}
 	return nil
 }
@@ -630,7 +630,9 @@ func (r *annotationResolver) duration(suffix AnnotationSuffix, def time.Duration
 	*field = source
 	d, err := time.ParseDuration(value)
 	if err != nil {
-		return 0, r.annotationError(suffix, fmt.Errorf("invalid duration %s: %w", outcome.QuoteValue(value), err))
+		// The time package error repeats the whole value, so the denial
+		// states the rule and quotes the value once.
+		return 0, r.annotationError(suffix, fmt.Errorf("invalid duration (want a Go duration such as 24h or 90m): %s", outcome.QuoteValue(value)))
 	}
 	return d, nil
 }
@@ -657,7 +659,7 @@ func parseEKU(value string) ([]x509.ExtKeyUsage, error) {
 		case "server":
 			usages = append(usages, x509.ExtKeyUsageServerAuth)
 		default:
-			return nil, fmt.Errorf("unknown extended key usage %s (valid: client, server)", outcome.QuoteValue(token))
+			return nil, fmt.Errorf("unknown extended key usage (valid: client, server): %s", outcome.QuoteValue(token))
 		}
 	}
 
@@ -675,7 +677,7 @@ func parseIPs(value string) ([]net.IP, error) {
 	for _, ipStr := range ipStrings {
 		ip := net.ParseIP(ipStr)
 		if ip == nil {
-			return nil, fmt.Errorf("invalid IP address %s", outcome.QuoteValue(ipStr))
+			return nil, fmt.Errorf("invalid IP address: %s", outcome.QuoteValue(ipStr))
 		}
 		ips = append(ips, ip)
 	}
@@ -694,13 +696,27 @@ func parseURIs(value string) ([]*url.URL, error) {
 	for _, uriStr := range uriStrings {
 		uri, err := url.Parse(uriStr)
 		if err != nil {
-			return nil, fmt.Errorf("invalid URI %s: %w", outcome.QuoteValue(uriStr), err)
+			return nil, fmt.Errorf("invalid URI (%s): %s", uriParseCause(err), outcome.QuoteValue(uriStr))
 		}
 		if uri.Scheme == "" {
-			return nil, fmt.Errorf("invalid URI %s: missing scheme", outcome.QuoteValue(uriStr))
+			return nil, fmt.Errorf("invalid URI (missing scheme): %s", outcome.QuoteValue(uriStr))
 		}
 		uris = append(uris, uri)
 	}
 
 	return uris, nil
+}
+
+// uriParseCauseMaxBytes bounds the parser cause in a URI denial.
+const uriParseCauseMaxBytes = 128
+
+// uriParseCause returns the cause of a url.Parse error without the copy of
+// the input that url.Error adds. The cause can still quote a part of the
+// input, such as a port, so it is cut at uriParseCauseMaxBytes.
+func uriParseCause(err error) string {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		err = urlErr.Err
+	}
+	return outcome.TruncateMessage(err.Error(), uriParseCauseMaxBytes)
 }

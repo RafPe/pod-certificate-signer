@@ -221,7 +221,7 @@ func validateVerifiedIdentities(kind string, values []string, allowed map[string
 	}
 	for _, value := range values {
 		if _, ok := allowed[value]; !ok {
-			return fmt.Errorf("%s %s is not derived from a verified pod identity; build it from ${...} interpolation of verified fields, or start the controller with --allow-unverified-identities", kind, outcome.QuoteValue(value))
+			return fmt.Errorf("%s is not derived from a verified pod identity: %s; build it from ${...} interpolation of verified fields, or start the controller with --allow-unverified-identities", kind, outcome.QuoteValue(value))
 		}
 	}
 	return nil
@@ -235,11 +235,11 @@ func validateVerifiedIdentities(kind string, values []string, allowed map[string
 func validateDNSNames(names []string) error {
 	for _, name := range names {
 		if problems := validation.IsDNS1123Subdomain(name); len(problems) > 0 {
-			return fmt.Errorf("DNS name %s is invalid: %s", outcome.QuoteValue(name), strings.Join(problems, "; "))
+			return fmt.Errorf("invalid DNS name (%s): %s", strings.Join(problems, "; "), outcome.QuoteValue(name))
 		}
 		for _, label := range strings.Split(name, ".") {
 			if problems := validation.IsDNS1123Label(label); len(problems) > 0 {
-				return fmt.Errorf("DNS name %s is invalid: label %s: %s", outcome.QuoteValue(name), outcome.QuoteValue(label), strings.Join(problems, "; "))
+				return fmt.Errorf("invalid DNS name (label %s: %s): %s", outcome.QuoteValue(label), strings.Join(problems, "; "), outcome.QuoteValue(name))
 			}
 		}
 	}

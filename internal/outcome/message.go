@@ -46,12 +46,27 @@ func EventNote(s string) string {
 	return TruncateMessage(s, EventNoteMaxBytes)
 }
 
-// QuoteValue quotes a requested value for a denial message, as %q does. A
-// value longer than QuotedValueMaxBytes is cut, and the quote is followed by
-// its full length, so the requester can still find the value.
+// QuoteValue quotes a requested value for a denial message, as %q does. The
+// quoted text of a long value holds at most QuotedValueMaxBytes bytes between
+// the quotes, cut after a whole escape sequence, and is followed by "..." and
+// the full length of the value. The limit applies to the escaped text, so that
+// a value of control bytes cannot fill an Event note.
 func QuoteValue(v string) string {
-	if len(v) <= QuotedValueMaxBytes {
-		return strconv.Quote(v)
+	if q := strconv.Quote(v); len(q) <= QuotedValueMaxBytes+2 {
+		return q
 	}
-	return fmt.Sprintf("%s (%d bytes)", strconv.Quote(TruncateMessage(v, QuotedValueMaxBytes)), len(v))
+	excerpt := make([]byte, 0, QuotedValueMaxBytes+2)
+	excerpt = append(excerpt, '"')
+	for i := 0; i < len(v); {
+		_, size := utf8.DecodeRuneInString(v[i:])
+		escaped := strconv.Quote(v[i : i+size])
+		escaped = escaped[1 : len(escaped)-1]
+		if len(excerpt)-1+len(escaped) > QuotedValueMaxBytes {
+			break
+		}
+		excerpt = append(excerpt, escaped...)
+		i += size
+	}
+	excerpt = append(excerpt, '"')
+	return fmt.Sprintf("%s... (%d bytes)", excerpt, len(v))
 }
