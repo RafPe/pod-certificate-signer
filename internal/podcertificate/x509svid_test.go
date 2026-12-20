@@ -32,9 +32,9 @@ func sameUsages(got, want []x509.ExtKeyUsage) bool {
 	return true
 }
 
-// profileRequest builds the config of a request with the given request
-// annotations (suffix to value) under opts with the profile on.
-func profileRequest(t *testing.T, podName, ns, sa string, annotations map[string]string, opts Options) (*Config, error) {
+// profileRequest builds the config of a request in namespace prod with the
+// given request annotations (suffix to value) under opts with the profile on.
+func profileRequest(t *testing.T, podName, sa string, annotations map[string]string, opts Options) (*Config, error) {
 	t.Helper()
 	opts.X509SVIDProfile = true
 	var a map[string]string
@@ -44,7 +44,7 @@ func profileRequest(t *testing.T, podName, ns, sa string, annotations map[string
 			a[testSignerName+suffix] = value
 		}
 	}
-	pcr, pod := dottedRequest(podName, ns, sa, a)
+	pcr, pod := dottedRequest(podName, "prod", sa, a)
 	return NewConfig(context.Background(), pcr, pod, testCSR(nil), opts)
 }
 
@@ -75,7 +75,7 @@ func TestX509SVIDProfileAddsServiceAccountID(t *testing.T) {
 					t.Fatalf("ServiceAccountSPIFFEID() = %q, %v; want %q", id, ok, tc.want)
 				}
 
-				got, err := profileRequest(t, "web", "prod", "api", nil, opts)
+				got, err := profileRequest(t, "web", "api", nil, opts)
 				if err != nil {
 					t.Fatalf("strict=%v: NewConfig: %v", strict, err)
 				}
@@ -153,7 +153,7 @@ func TestX509SVIDProfileAcceptsOneCandidate(t *testing.T) {
 			" spiffe://corp.example/ns/prod/pod/web ",
 		} {
 			opts := Options{TrustDomain: "corp.example", RequireNamespacedIdentities: strict, EnableInterpolation: true}
-			config, err := profileRequest(t, "web", "prod", "api", map[string]string{"-uris": uri}, opts)
+			config, err := profileRequest(t, "web", "api", map[string]string{"-uris": uri}, opts)
 			if err != nil {
 				t.Fatalf("strict=%v uris=%q: NewConfig: %v", strict, uri, err)
 			}
@@ -188,7 +188,7 @@ func TestX509SVIDProfileDeniesURIValues(t *testing.T) {
 	} {
 		for _, strict := range strictModes {
 			t.Run(tc.name, func(t *testing.T) {
-				config, err := profileRequest(t, "web", "prod", "api", map[string]string{"-uris": tc.value},
+				config, err := profileRequest(t, "web", "api", map[string]string{"-uris": tc.value},
 					Options{RequireNamespacedIdentities: strict})
 				requireDenial(t, config, err, tc.reason)
 				requireDenial(t, config, err, `annotation "`+key+`"`)
@@ -211,11 +211,11 @@ func TestX509SVIDProfileExtKeyUsage(t *testing.T) {
 	for _, strict := range strictModes {
 		opts := Options{RequireNamespacedIdentities: strict}
 		for _, value := range []string{"client", "server", "server,server"} {
-			config, err := profileRequest(t, "web", "prod", "api", map[string]string{"-eku": value}, opts)
+			config, err := profileRequest(t, "web", "api", map[string]string{"-eku": value}, opts)
 			requireDenial(t, config, err, `annotation "`+key+`": --x509-svid-profile requires the extended key usages client and server`)
 		}
 		for _, value := range []string{"client,server", "server,client", "client, server, client"} {
-			config, err := profileRequest(t, "web", "prod", "api", map[string]string{"-eku": value}, opts)
+			config, err := profileRequest(t, "web", "api", map[string]string{"-eku": value}, opts)
 			if err != nil {
 				t.Fatalf("strict=%v eku=%q: NewConfig: %v", strict, value, err)
 			}
@@ -223,7 +223,7 @@ func TestX509SVIDProfileExtKeyUsage(t *testing.T) {
 				t.Errorf("strict=%v eku=%q: ExtKeyUsage %v source %q", strict, value, config.ExtKeyUsage, config.Sources.ExtKeyUsage)
 			}
 		}
-		config, err := profileRequest(t, "web", "prod", "api", map[string]string{"-eku": "bogus"}, opts)
+		config, err := profileRequest(t, "web", "api", map[string]string{"-eku": "bogus"}, opts)
 		requireDenial(t, config, err, "unknown extended key usage")
 	}
 }
@@ -233,10 +233,10 @@ func TestX509SVIDProfileExtKeyUsage(t *testing.T) {
 func TestX509SVIDProfileWithoutServiceAccount(t *testing.T) {
 	for _, strict := range strictModes {
 		opts := Options{RequireNamespacedIdentities: strict}
-		config, err := profileRequest(t, "web", "prod", "", nil, opts)
+		config, err := profileRequest(t, "web", "", nil, opts)
 		requireDenial(t, config, err, "--x509-svid-profile adds the service-account SPIFFE ID when the uris annotation is absent, and the request has no service account name")
 
-		config, err = profileRequest(t, "web", "prod", "", map[string]string{"-uris": "spiffe://cluster.local/ns/prod/pod/web"}, opts)
+		config, err = profileRequest(t, "web", "", map[string]string{"-uris": "spiffe://cluster.local/ns/prod/pod/web"}, opts)
 		if err != nil {
 			t.Fatalf("strict=%v: NewConfig(pod ID): %v", strict, err)
 		}
@@ -251,7 +251,7 @@ func TestX509SVIDProfileWithoutServiceAccount(t *testing.T) {
 func TestX509SVIDProfileDottedNames(t *testing.T) {
 	for _, strict := range strictModes {
 		opts := Options{TrustDomain: "corp.example", RequireNamespacedIdentities: strict}
-		config, err := profileRequest(t, "api.prod", "prod", "api.v2", nil, opts)
+		config, err := profileRequest(t, "api.prod", "api.v2", nil, opts)
 		if err != nil {
 			t.Fatalf("strict=%v: NewConfig: %v", strict, err)
 		}
@@ -263,11 +263,10 @@ func TestX509SVIDProfileDottedNames(t *testing.T) {
 			"spiffe://corp.example/ns/prod/sa/api/v2",
 			"spiffe://corp.example/ns/prod/pod/api",
 		} {
-			config, err := profileRequest(t, "api.prod", "prod", "api.v2", map[string]string{"-uris": uri}, opts)
+			config, err := profileRequest(t, "api.prod", "api.v2", map[string]string{"-uris": uri}, opts)
 			requireDenial(t, config, err, "is not derived from a verified pod identity")
 		}
-		config, err = profileRequest(t, "api.prod", "prod", "api.v2", map[string]string{"-uris": "spiffe://corp.example/ns/prod/pod/api.prod"}, opts)
-		if err != nil {
+		if _, err := profileRequest(t, "api.prod", "api.v2", map[string]string{"-uris": "spiffe://corp.example/ns/prod/pod/api.prod"}, opts); err != nil {
 			t.Fatalf("strict=%v: NewConfig(dotted pod ID): %v", strict, err)
 		}
 	}
@@ -283,7 +282,7 @@ func TestX509SVIDProfileBeforeStrictSANCheck(t *testing.T) {
 	_, err := NewConfig(context.Background(), pcr, pod, testCSR(nil), opts)
 	requireDenial(t, nil, err, "--require-namespaced-identities requires at least one DNS or URI SAN")
 
-	config, err := profileRequest(t, name, "prod", "api", nil, opts)
+	config, err := profileRequest(t, name, "api", nil, opts)
 	if err != nil {
 		t.Fatalf("NewConfig with the profile: %v", err)
 	}
@@ -293,7 +292,7 @@ func TestX509SVIDProfileBeforeStrictSANCheck(t *testing.T) {
 
 	// Without a service account, the profile denial comes first and names
 	// the profile, not the strict SAN check.
-	config, err = profileRequest(t, name, "prod", "", nil, opts)
+	config, err = profileRequest(t, name, "", nil, opts)
 	requireDenial(t, config, err, "--x509-svid-profile adds the service-account SPIFFE ID")
 }
 
