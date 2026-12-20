@@ -1,0 +1,2 @@
+kind: Added
+body: Added the opt-in `--trust-domain` flag (Helm `signer.trust_domain`) that sets the SPIFFE trust domain of the service-account and pod SPIFFE IDs apart from `--cluster-fqdn`; without it the IDs are unchanged, and with it a workload that requests the old ID is denied at its next renewal (ADR-0009).
