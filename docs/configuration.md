@@ -440,17 +440,29 @@ off by default. With the flag off, nothing changes.
 
 > [!WARNING]
 > **The flag gives client authentication to projections that ask for no
-> usage.** With the flag on, a `podCertificate` projection without an `eku`
-> key gets `clientAuth` and `serverAuth`, and one URI SAN. Without the flag it
-> gets `serverAuth` only and no URI SAN. This applies in every namespace that
-> can use the signer, also in a namespace that
-> `examples/validating-admission-policy-eku.yaml` treats as server-only: that
-> policy checks only an explicit `eku` key, and the identity policy checks only
-> identity keys. Before you turn the flag on, limit which namespaces and
-> service accounts may use the signer, for projections with and without
-> annotations. See [Restricting annotations with a
+> usage.** The signer reads each key from the projection
+> (`spec.unverifiedUserAnnotations`), else from the pod metadata annotations
+> while `--allow-pod-annotations` is on. A key that neither source sets is
+> absent, and the flag changes its default:
+>
+> - **No effective `eku` key.** Flag off: `serverAuth` only. Flag on:
+>   `clientAuth` and `serverAuth`.
+> - **No effective `uris` key.** Flag off: no URI SAN. Flag on: one URI SAN,
+>   the service-account ID. With the flag off, a `uris` key with the pod ID
+>   still issues that URI SAN.
+>
+> The two keys are independent: a projection with a `uris` key and no `eku`
+> key gets client usage too. This applies in every namespace that can use the
+> signer, also in a namespace that `examples/validating-admission-policy-eku.yaml`
+> treats as server-only. That policy checks only an `eku` key in the
+> projection, unless its `profileSigner` variable is `true`, and it never reads
+> the pod metadata. The identity policy checks only identity keys. Before you
+> turn the flag on, limit which namespaces and service accounts may use the
+> signer, for projections with and without annotations, and handle the pods
+> that already run (see the rollout below). Keep server-only tenants on a
+> signer release without the flag, and give new client workloads a separate
+> signer release with the flag. See [Restricting annotations with a
 > ValidatingAdmissionPolicy](#restricting-annotations-with-a-validatingadmissionpolicy).
-> Keep server-only tenants on a signer release without the flag.
 
 | | Flag off (default) | Flag on |
 | --- | --- | --- |
@@ -511,41 +523,92 @@ constraints). A peer can rely on the shape for each leaf of a CA only when
 every signer that uses that CA runs with the flag, for example a separate
 signer release with its own CA.
 
-**Rollout.** Keep one authorized SPIFFE ID and both usages through the
-rollout, and change the identity of a workload only after its peers accept the
-new one:
+**Rollout.** The admission policies check Pod CREATE only. A pod that already
+runs keeps its projection, and its next request after the flag is on gets the
+profile defaults: a pod without an `eku` key gets client usage at its next
+renewal, also in a namespace without the label of the access policy. Keep one
+authorized SPIFFE ID and both usages through the rollout, give each verifier
+the target ID before any workload value changes, and change the identity of a
+workload only after its peers accept the new one:
 
-1. Find each workload of the signer with a `uris`, `eku` or `cn` value, in
-   `spec.unverifiedUserAnnotations` and in the deprecated pod annotations. Note
-   which SPIFFE ID the peers of each workload authorize.
-2. Apply the admission policies of the warning above.
-3. Make each workload with explicit values valid under the profile while the
-   flag is still off: one SPIFFE ID of the pod in `uris` (the one that its
-   peers authorize) and `eku: client,server`. Such a request issues with and
-   without the flag. Do not remove the `uris` or `eku` key in this step.
-4. Configure the verifiers first: each verifier accepts the IDs that the
-   workloads will present, with the trust bundle of the trust domain.
-5. Set `signer.x509_svid_profile: true` and roll out the controller. Check that
+1. Inventory the live state of the signer. List each pod with a
+   `podCertificate` projection for the signer, with or without annotations,
+   and each PodCertificateRequest of the signer without an `Issued`, `Denied`
+   or `Failed` condition. For each projection, read the `uris`, `eku` and `cn`
+   keys in both sources: the projection (`spec.unverifiedUserAnnotations` of
+   the request) and the pod metadata annotations, which the signer reads while
+   `--allow-pod-annotations` is on and the projection does not set the key.
+   Note the effective value of each key, the ID that the pod will get with the
+   flag, and the ID that its peers authorize.
+2. Apply the access policy and the EKU policy of the warning above, and verify
+   them before the flag is on: a dry-run pod create (`kubectl create
+   --dry-run=server`) for an allowed and a denied namespace and account. Verify
+   the RBAC too: who can create PodCertificateRequests (only the nodes), who
+   can change the namespace label and the account annotation, and who can
+   create pods with each listed service account.
+3. Move or drain each running pod that must stay server-only, or that the
+   access policy would not admit, before the flag is on: move it to a signer
+   release without the flag, or delete it. The policy does not judge a pod that
+   already exists.
+4. Stage the verifier permissions: each verifier accepts the current ID and the
+   target ID of each workload, with the trust bundle of the trust domain. Do
+   this before any step that edits a workload value.
+5. While the flag is off, make each workload with explicit values valid under
+   the profile: one SPIFFE ID of the pod in `uris` (the one that its peers
+   authorize) and `eku: client,server`. Such a request issues with and without
+   the flag. Check both sources for each key: a value in the pod metadata that
+   the projection does not override is the effective value. Do not remove a
+   `uris` or `eku` key in this step.
+6. Set `signer.x509_svid_profile: true` and roll out the controller. Check that
    each replica runs with `--x509-svid-profile=true`; the leader can move to
    any replica.
-6. Wait for each workload to renew. Check the new certificate (one URI SAN,
-   both usages), that the application reloaded the credential bundle, and
-   that the request has no `Denied` condition with reason
+7. Wait for each workload to renew. Read the next mounted certificate from the
+   credential bundle of the pod, for example `kubectl exec <pod> -- cat
+   /var/run/x509/credentialbundle.pem | openssl x509 -noout -ext
+   subjectAltName,extendedKeyUsage`: one URI SAN, the expected ID, both usages.
+   Check that the application reloaded the credential bundle, and that no
+   request has a `Denied` condition with reason
    `InvalidUnverifiedUserAnnotations`.
-7. Only for a workload that must change to the service-account ID: authorize
-   that ID at its peers, then remove its `uris` key. A workload that requested
-   the pod ID gets a different ID, the service-account ID, after its `uris` key
-   is removed. Each pod of the account gets that same ID.
+8. Only for a workload that must change to the service-account ID: authorize
+   that ID at its peers (step 4), then clear a shadowed `uris` value in the pod
+   metadata, and only then remove the `uris` key of the projection. While the
+   pod metadata holds a `uris` value, removing the projection key does not
+   select the default: with two URIs in the metadata the renewal is denied, and
+   with one pod ID in the metadata the old ID stays. A workload that requested
+   the pod ID gets a different ID, the service-account ID, and each pod of the
+   account gets that same ID. Check the next mounted ID and the reload as in
+   step 7.
 
 A workload that the profile denies is denied at its next renewal. Its current
 certificate stays valid until it expires.
 
+**Direct PodCertificateRequest writers.** The access policy checks Pods. A
+client that creates a PodCertificateRequest directly does not create a Pod, so
+the policy does not judge it. The controller checks that the named pod exists
+with the same UID and is not being deleted, and it applies the profile, but it
+does not repeat the namespace and account rules of the policy. Grant `create`
+on `podcertificaterequests` to the nodes only, and review each other grant.
+
+**Revoking access.** Removing the namespace label, or an account from the
+annotation list, stops new pods only. A pod that already runs keeps its
+projection and renews with the profile defaults. To revoke access:
+
+1. Remove the label or the account from the list, so that no new pod is
+   admitted.
+2. Delete or move each pod of the namespace or account that has a projection
+   for the signer, so that it requests no new certificate.
+3. Remove the ID of the workload from the authorization of its peers. The
+   signer has no revocation list: a certificate that it issued stays valid
+   until it expires. Only a CA rotation invalidates it earlier, for every
+   workload of the CA.
+
 **Rollback.** Before you remove the flag, restore compatible values on each
 workload that depends on the profile defaults: a `uris` value with the ID that
-its peers authorize, and `eku: client,server` where it needs client use.
-Without the flag, a projection with neither a `uris` nor an `eku` key gets no
-URI SAN and `serverAuth` only at its next renewal. A workload with explicit
-values keeps them.
+its peers authorize, and `eku: client,server` where it needs client use. Check
+both sources: a pod metadata value applies where the projection does not set
+the key. Without the flag, a projection without an effective `eku` key gets
+`serverAuth` only, and one without an effective `uris` key gets no URI SAN, at
+its next renewal. A workload with explicit values keeps them.
 
 To run SVIDs and other certificates side by side, run a second signer release
 with its own signer name and CA. Use
@@ -728,10 +791,18 @@ are. At admission time, they control which pods can set signer-prefixed
 [`examples/validating-admission-policy-eku.yaml`](https://github.com/rafpe/pod-certificate-signer/blob/main/examples/validating-admission-policy-eku.yaml)
 is a second, standalone example for `eku`. It uses a namespace label to control
 which extended key usages a workload can request: `server`, `client`, or both.
-Thus you can limit client-auth certificates to specific namespaces. For a
-signer with `--x509-svid-profile`, set its `profileSigner` variable to `true`:
-then a projection without an `eku` key needs the namespace profile `both`,
-because the signer gives it client and server usage.
+Thus you can limit client-auth certificates to specific namespaces. Its
+`profileSigner` variable is `false` by default: then a projection without an
+`eku` key is always admitted, which matches a signer without
+`--x509-svid-profile` (server usage only). For a signer with the flag, set
+`profileSigner` to `true`: then a projection without an `eku` key needs the
+namespace profile `both`, because the signer gives it client and server usage.
+The policy reads only the `userAnnotations` of the projection. While
+`--allow-pod-annotations` is on (the chart default until 4.0.0), the signer
+reads an `eku` key that the projection does not set from the pod metadata, so
+a pod metadata value `client,server` gives client usage that the policy does
+not see, with or without the profile. When you enforce an EKU restriction,
+turn the fallback off, or extend the policy to `object.metadata.annotations`.
 
 [`examples/validating-admission-policy-x509-svid.yaml`](https://github.com/rafpe/pod-certificate-signer/blob/main/examples/validating-admission-policy-x509-svid.yaml)
 limits which namespaces and service accounts may use a signer with
@@ -739,8 +810,11 @@ limits which namespaces and service accounts may use a signer with
 without annotations: the namespace needs the label
 `pcs.example.org/x509-svid=true`, and the service account of the pod must be
 in the namespace annotation `pcs.example.org/x509-svid-service-accounts`. It
-checks pods only. Keep the RBAC for PodCertificateRequests limited to the
-nodes.
+checks Pod CREATE only: it does not judge a pod that already runs, and
+removing the label does not revoke such a pod (see the rollout and the
+revocation steps of [X.509-SVID profile](#x509-svid-profile)). It does not
+judge a direct PodCertificateRequest writer: keep the RBAC for
+PodCertificateRequests limited to the nodes.
 
 **When to use it.** If you enable `--allow-unverified-identities`, this policy
 alone does not replace the verified identity set: within an allowed namespace,

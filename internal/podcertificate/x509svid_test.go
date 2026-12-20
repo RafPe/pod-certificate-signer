@@ -507,3 +507,43 @@ func TestX509SVIDProfileBoundsInvalidComponents(t *testing.T) {
 		})
 	}
 }
+
+// With the pod-annotation fallback on, removing the uris key of the projection
+// does not select the default when the pod metadata also holds a uris value:
+// the metadata value takes over. Two shadowed URIs deny the renewal, and one
+// shadowed pod ID keeps the old ID. Only with the metadata value cleared does
+// the profile add the service-account ID. The rollout in docs/configuration.md
+// depends on this order.
+func TestX509SVIDProfileShadowedPodMetadataURI(t *testing.T) {
+	const podID, saID = "spiffe://cluster.local/ns/prod/pod/web", "spiffe://cluster.local/ns/prod/sa/api"
+	key := testSignerName + "-uris"
+	opts := Options{X509SVIDProfile: true, AllowPodAnnotations: true}
+	for _, tc := range []struct {
+		name, metadata string
+		want           string
+		source         Source
+		denial         string
+	}{
+		{"two shadowed URIs", podID + "," + saID, "", "", "--x509-svid-profile allows exactly one URI SAN, and the value has 2"},
+		{"one shadowed pod ID", podID, podID, SourcePod, ""},
+		{"metadata cleared", "", saID, SourceDefault, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pcr, pod := dottedRequest("web", "prod", "api", map[string]string{testSignerName + "-eku": "client,server"})
+			if tc.metadata != "" {
+				pod.Annotations = map[string]string{key: tc.metadata}
+			}
+			config, err := NewConfig(context.Background(), pcr, pod, testCSR(nil), opts)
+			if tc.denial != "" {
+				requireDenial(t, config, err, tc.denial)
+				return
+			}
+			if err != nil {
+				t.Fatalf("NewConfig: %v", err)
+			}
+			if got := uriList(config.URIs); !reflect.DeepEqual(got, []string{tc.want}) || config.Sources.URIs != tc.source {
+				t.Errorf("URIs = %v from %q, want [%s] from %q", got, config.Sources.URIs, tc.want, tc.source)
+			}
+		})
+	}
+}

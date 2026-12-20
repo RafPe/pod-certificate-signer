@@ -25,6 +25,16 @@
 # namespaces and service accounts that may use the signer at all, also apply
 # validating-admission-policy-x509-svid.yaml.
 #
+# LIMIT, with or without the profile: this policy reads only the
+# userAnnotations of each podCertificate projection. With the deprecated
+# pod-annotation fallback on (signer.allow_pod_annotations: true, the chart
+# default until 4.0.0), the signer reads a key that the projection does not
+# set from the pod metadata annotations. A pod with the metadata annotation
+# example.org/signer-eku: client,server then gets client usage, and this policy
+# does not see it. When you enforce an EKU restriction, set
+# signer.allow_pod_annotations: false, or extend the check to
+# object.metadata.annotations.
+#
 # Change `signerName`, the label key and the match rules of the binding for
 # your environment. Before you enforce it, test it on your target cluster with
 # `kubectl apply --dry-run=server`. The chart does not apply this policy. Apply
