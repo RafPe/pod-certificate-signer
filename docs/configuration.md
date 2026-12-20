@@ -306,9 +306,11 @@ warnings log at error level. They are visible at `--zap-log-level` (Helm
 The chart renders `--require-namespaced-identities=true` when
 `signer.require_namespaced_identities` is true, and no argument otherwise. The
 chart reads both identity values as the binary reads a boolean flag, so the
-string `"false"` is false. It renders the parsed value of
-`signer.allow_unverified_identities` after it trims surrounding whitespace,
-and any other spelling fails the render. `values.yaml` does not set the key: a missing key is
+string `"false"` is false. For `signer.allow_unverified_identities` the chart
+accepts only the spellings of the Go flag (`1`, `t`, `T`, `TRUE`, `true`,
+`True`, `0`, `f`, `F`, `FALSE`, `false`, `False`) and renders the parsed value.
+Any other value, a value with whitespace on either side included, fails the
+render. `values.yaml` does not set the key: a missing key is
 false, and any other value than a boolean spelling, `null` included, fails the
 render. The flag needs the 3.2.1 image. An image pinned to
 3.2.0 exits on the unknown flag. Update or clear an `image.tag` pin before you

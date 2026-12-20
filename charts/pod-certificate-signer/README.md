@@ -149,10 +149,10 @@ containment steps for certificates that are already signed.
 `signer.allow_unverified_identities: true` turns off the set. Use it together
 with an authorization policy for the input paths that are on. The chart DNS SAN
 policy (`admissionPolicies.dnsSANValidation`) checks syntax and is not such a
-policy. The chart trims surrounding whitespace, reads the value as Go
-`strconv.ParseBool` does, and renders the parsed value as
-`--allow-unverified-identities=true` or `=false`. Any other spelling fails the
-render.
+policy. The chart accepts only the spellings of the Go flag (`1`, `t`, `T`,
+`TRUE`, `true`, `True`, `0`, `f`, `F`, `FALSE`, `false`, `False`) and renders
+the parsed value as `--allow-unverified-identities=true` or `=false`. Any other
+value, a value with whitespace on either side included, fails the render.
 
 > [!WARNING]
 > **Breaking change (2.0.0).** By default, the signer compares literal identity

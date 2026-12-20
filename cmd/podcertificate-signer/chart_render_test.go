@@ -569,36 +569,43 @@ func renderedCommand(t *testing.T, out string) []string {
 	}
 }
 
-// signer.allow_unverified_identities is parsed once, as Go strconv.ParseBool
-// reads it after the chart trims surrounding whitespace, and the chart renders
-// the parsed value. A trailing space cannot hide a conflict, and a spelling
-// that is not a boolean fails the render instead of the controller start.
+// The chart accepts exactly the strings that the Go flag accepts for
+// --allow-unverified-identities and renders the parsed value. A string with
+// whitespace on either side fails the render: the binary rejects it too, so
+// the chart must not turn it into a valid argument.
 func TestChartParsesAllowUnverifiedIdentities(t *testing.T) {
-	for value, want := range map[string]string{
-		"false": "false", "true": "true", "False": "false", "TRUE": "true", "1": "true", "0": "false",
-		"true ": "true", " false": "false",
-	} {
-		t.Run(value, func(t *testing.T) {
-			cmd := renderedCommand(t, renderChart(t, "string:"+allowKey+"="+value))
-			if !slices.Contains(cmd, "--allow-unverified-identities="+want) {
-				t.Errorf("command %q does not carry --allow-unverified-identities=%s", cmd, want)
-			}
-		})
+	values := []string{
+		"1", "t", "T", "TRUE", "true", "True", "0", "f", "F", "FALSE", "false", "False",
+		" true", "true ", "\ttrue", "true\t", "\u00a0true", "true\u00a0", " false", "false\t",
+		"flase", "yes", "on", "TrUe", "1.0", "",
 	}
-	for _, value := range []string{"flase", "yes", "on", ""} {
-		t.Run("invalid "+value, func(t *testing.T) {
+	for _, value := range values {
+		t.Run(strconv.Quote(value), func(t *testing.T) {
+			want, parseErr := strconv.ParseBool(value)
 			out, err := renderChartResult(t, "string:"+allowKey+"="+value)
-			if err == nil || !strings.Contains(out, allowKey+" must be true or false") {
-				t.Errorf("helm template error = %v, want a refusal that names %s:\n%s", err, allowKey, out)
+			if parseErr != nil {
+				if err == nil || !strings.Contains(out, allowKey+" must be true or false") {
+					t.Errorf("helm template error = %v, want a refusal that names %s:\n%s", err, allowKey, out)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("helm template failed: %v\n%s", err, out)
+			}
+			arg := "--allow-unverified-identities=" + strconv.FormatBool(want)
+			if cmd := renderedCommand(t, out); !slices.Contains(cmd, arg) {
+				t.Errorf("command %q does not carry %s", cmd, arg)
 			}
 		})
 	}
-	// A trailing space reaches the binary as true, so the chart refuses the
-	// conflicts as the binary does.
-	for _, other := range []string{"string:" + trustDomainKey + "=corp.example", strictKey + "=true"} {
-		out, err := renderChartResult(t, "string:"+allowKey+"=true ", other)
-		if err == nil {
-			t.Errorf("helm template (%s, allow \"true \") succeeded, want the conflict failure:\n%s", other, out)
+	// The conflict checks use the parsed value, so every true spelling fails
+	// them.
+	for _, value := range []string{"True", "1", "t"} {
+		for _, other := range []string{"string:" + trustDomainKey + "=corp.example", strictKey + "=true"} {
+			out, err := renderChartResult(t, "string:"+allowKey+"="+value, other)
+			if err == nil {
+				t.Errorf("helm template (%s, allow %q) succeeded, want the conflict failure:\n%s", other, value, out)
+			}
 		}
 	}
 }

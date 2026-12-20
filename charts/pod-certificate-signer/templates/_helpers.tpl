@@ -148,16 +148,16 @@ string or null included, fails the render.
 
 {{/*
 allowUnverifiedIdentities prints "true" or "false" for
-signer.allow_unverified_identities. The chart trims surrounding whitespace and
-reads the value as Go strconv.ParseBool does, and the Deployment renders this
-parsed value. So a trailing space cannot hide a conflict check from the chart
-while the binary still reads true. A missing key is false. Any other value
-fails the render.
+signer.allow_unverified_identities. The chart accepts exactly the spellings
+that Go strconv.ParseBool accepts (1 t T TRUE true True 0 f F FALSE false
+False), and the Deployment and each conflict check use this one parsed value.
+A string with whitespace on either side fails the render, as it fails the Go
+flag. A missing key is false. Any other value fails the render.
 */}}
 {{- define "pod-certificate-signer.allowUnverifiedIdentities" -}}
 {{- if hasKey .Values.signer "allow_unverified_identities" -}}
 {{- $raw := .Values.signer.allow_unverified_identities -}}
-{{- $v := ternary "null" (toString $raw | trim) (kindIs "invalid" $raw) -}}
+{{- $v := ternary "null" (toString $raw) (kindIs "invalid" $raw) -}}
 {{- if has $v (list "1" "t" "T" "TRUE" "true" "True") -}}
 true
 {{- else if has $v (list "0" "f" "F" "FALSE" "false" "False") -}}
