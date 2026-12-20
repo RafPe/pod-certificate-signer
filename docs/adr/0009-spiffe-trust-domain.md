@@ -155,7 +155,7 @@ ID has expired.
       mode on and off, hints, dotted names, the grammar and the conflict.
 - [x] Flag tests and offline chart renders in `cmd/podcertificate-signer`.
 - [x] An envtest spec with a second manager that runs with a trust domain.
-- [ ] The Kind profile `custom-trust-domain` in `test/e2e`.
+- [x] The Kind profile `custom-trust-domain` in `test/e2e` (Kubernetes 1.37, 2026-12-20).
 
 ## Alternatives Considered
 
