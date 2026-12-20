@@ -20,6 +20,12 @@ import (
 )
 
 func dryRunPodAdmission(name, requestedSigner string, annotations map[string]string) (string, error) {
+	return dryRunPodAdmissionAs(name, requestedSigner, "", annotations)
+}
+
+// dryRunPodAdmissionAs is dryRunPodAdmission for a pod that runs as
+// serviceAccount. An empty serviceAccount leaves spec.serviceAccountName unset.
+func dryRunPodAdmissionAs(name, requestedSigner, serviceAccount string, annotations map[string]string) (string, error) {
 	pod := &corev1.Pod{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
 		ObjectMeta: metav1.ObjectMeta{
@@ -27,6 +33,7 @@ func dryRunPodAdmission(name, requestedSigner string, annotations map[string]str
 			Namespace: workloadNamespace,
 		},
 		Spec: corev1.PodSpec{
+			ServiceAccountName: serviceAccount,
 			Containers: []corev1.Container{{
 				Name:    "workload",
 				Image:   "busybox:1.37",
@@ -163,14 +170,32 @@ func setWorkloadNamespaceMetadata(kind, key, value string) {
 	})
 }
 
+// createWorkloadServiceAccount creates a service account in the workload
+// namespace, so that a dry-run pod can name it, and deletes it at cleanup.
+func createWorkloadServiceAccount(name string) {
+	GinkgoHelper()
+	out, err := utils.Run(exec.Command("kubectl", "create", "serviceaccount", name, "-n", workloadNamespace))
+	Expect(err).NotTo(HaveOccurred(), out)
+	DeferCleanup(func() {
+		_, _ = utils.Run(exec.Command("kubectl", "delete", "serviceaccount", name, "-n", workloadNamespace, "--ignore-not-found"))
+	})
+}
+
 // expectAdmissionEventually waits until a dry-run create of a pod with a
 // projection for requestedSigner and annotations is admitted (want true) or
 // rejected with a message that contains reject. A new policy takes effect
 // after a short delay.
 func expectAdmissionEventually(name, requestedSigner string, annotations map[string]string, want bool, reject string) {
 	GinkgoHelper()
+	expectAdmissionAsEventually(name, requestedSigner, "", annotations, want, reject)
+}
+
+// expectAdmissionAsEventually is expectAdmissionEventually for a pod that runs
+// as serviceAccount.
+func expectAdmissionAsEventually(name, requestedSigner, serviceAccount string, annotations map[string]string, want bool, reject string) {
+	GinkgoHelper()
 	Eventually(func(g Gomega) {
-		out, err := dryRunPodAdmission(name, requestedSigner, annotations)
+		out, err := dryRunPodAdmissionAs(name, requestedSigner, serviceAccount, annotations)
 		if want {
 			g.Expect(err).NotTo(HaveOccurred(), out)
 			return
@@ -194,6 +219,26 @@ func defineX509SVIDPolicyExampleTests() {
 		It("rejects a projection without annotations in a namespace without the label", func() {
 			expectAdmissionEventually("svid-vap-unlabeled", signerName, nil, false, reject)
 			expectAdmissionEventually("svid-vap-other-signer", "other.example/signer", nil, true, "")
+		})
+
+		// Each case below keeps the account list and changes one predicate,
+		// so a policy without the label check or without the account check
+		// fails one of them.
+		It("rejects a listed service account in a namespace without the label", func() {
+			createWorkloadServiceAccount("api")
+			setWorkloadNamespaceMetadata("annotate", "pcs.example.org/x509-svid-service-accounts", "api, default")
+			expectAdmissionAsEventually("svid-vap-unlabeled-api", signerName, "api", nil, false, reject)
+			expectAdmissionEventually("svid-vap-unlabeled-default", signerName, nil, false, reject)
+		})
+
+		It("admits a listed named account and rejects an unlisted one under the same label and list", func() {
+			createWorkloadServiceAccount("api")
+			createWorkloadServiceAccount("worker")
+			setWorkloadNamespaceMetadata("label", "pcs.example.org/x509-svid", "true")
+			setWorkloadNamespaceMetadata("annotate", "pcs.example.org/x509-svid-service-accounts", "api")
+			expectAdmissionAsEventually("svid-vap-named-api", signerName, "api", nil, true, "")
+			expectAdmissionAsEventually("svid-vap-named-worker", signerName, "worker", nil, false, reject)
+			expectAdmissionEventually("svid-vap-named-default", signerName, nil, false, reject)
 		})
 
 		It("admits only a listed service account in a labeled namespace", func() {
