@@ -8,6 +8,10 @@
 {{- if and $allowUnverified $trustDomain }}
 {{- fail "signer.trust_domain cannot be combined with signer.allow_unverified_identities true: allow_unverified_identities turns off the verified identity set whose SPIFFE IDs trust_domain sets" }}
 {{- end }}
+{{- $x509SVIDProfile := include "pod-certificate-signer.x509SVIDProfile" . | eq "true" }}
+{{- if and $allowUnverified $x509SVIDProfile }}
+{{- fail "signer.allow_unverified_identities and signer.x509_svid_profile cannot both be true: allow_unverified_identities turns off the verified identity set that limits the SPIFFE ID of the profile" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -84,6 +88,10 @@ spec:
             {{- /* Rendered only when true: a 3.2.0 binary (an image pinned to 3.2.0) exits on an unknown flag. */}}
             {{- if $requireNamespaced }}
             - --require-namespaced-identities=true
+            {{- end }}
+            {{- /* Rendered only when true: an older binary exits on an unknown flag (ADR-0010). */}}
+            {{- if $x509SVIDProfile }}
+            - --x509-svid-profile=true
             {{- end }}
             - --allow-pod-annotations={{ .Values.signer.allow_pod_annotations }}
             - --audit-enabled={{ .Values.audit.enabled }}

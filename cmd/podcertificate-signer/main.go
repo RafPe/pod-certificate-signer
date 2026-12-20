@@ -92,6 +92,10 @@ const (
 	// the chart value signer.require_namespaced_identities.
 	defaultRequireNamespacedIdentities = false
 
+	// defaultX509SVIDProfile is the shipped default for --x509-svid-profile:
+	// off (ADR-0010). Mirrored by the chart value signer.x509_svid_profile.
+	defaultX509SVIDProfile = false
+
 	// defaultMetricsSecure is the shipped default for --metrics-secure: the
 	// metrics endpoint is served over HTTPS and every scrape is authenticated
 	// and authorized. Mirrored, inverted, by the chart value metrics.insecure.
@@ -207,6 +211,12 @@ func registerFlags(fs *flag.FlagSet) *flags {
 			"URI SAN. Off by default; 4.0.0 turns it on. The controller does not start when it is on together with "+
 			"--allow-unverified-identities, or when the final DNS label of the cluster FQDN is \"pod\" or \"svc\". "+
 			"See \"Identity constraints\" in docs/configuration.md.")
+	fs.BoolVar(&f.certOpts.X509SVIDProfile, "x509-svid-profile", defaultX509SVIDProfile,
+		"Issue every certificate as an X.509-SVID leaf: exactly one URI SAN, a SPIFFE ID with a path, and the client "+
+			"and server extended key usages. Without a uris annotation the signer adds the service-account SPIFFE ID. "+
+			"A request for two URIs, a URI that is not a SPIFFE ID, or an eku value that is not client and server is "+
+			"denied. Off by default. The controller does not start when it is on together with "+
+			"--allow-unverified-identities. See ADR-0010.")
 	fs.BoolVar(&f.certOpts.AllowPodAnnotations, "allow-pod-annotations", defaultAllowPodAnnotations,
 		"Fall back to the pod's own annotations for configuration values the PodCertificateRequest does not carry in "+
 			"spec.unverifiedUserAnnotations. Deprecated and removed in 4.0.0; on by default until then. Set to false once "+
@@ -412,7 +422,7 @@ func validateFlags(f *flags) error {
 	}
 	if err := certOpts.Validate(); err != nil {
 		return fmt.Errorf("invalid certificate options (--cluster-fqdn, --trust-domain, --allow-unverified-identities, "+
-			"--require-namespaced-identities): %w", err)
+			"--require-namespaced-identities, --x509-svid-profile): %w", err)
 	}
 	if certOpts.ClusterFQDNOverlapsShortForms() {
 		logStartWarning("the cluster FQDN ends in a \"pod\" or \"svc\" label, so the signer can issue the same "+

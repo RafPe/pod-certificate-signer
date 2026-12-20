@@ -221,6 +221,7 @@ func TestChartSecurityDefaultsMatchBinary(t *testing.T) {
 			AllowUnverifiedIdentities     *bool `json:"allow_unverified_identities"`
 			AllowPodAnnotations           *bool `json:"allow_pod_annotations"`
 			RequireNamespacedIdentities   *bool `json:"require_namespaced_identities"`
+			X509SVIDProfile               *bool `json:"x509_svid_profile"`
 		} `json:"signer"`
 		Metrics struct {
 			Insecure *bool `json:"insecure"`
@@ -253,6 +254,13 @@ func TestChartSecurityDefaultsMatchBinary(t *testing.T) {
 	}
 	if defaultRequireNamespacedIdentities {
 		t.Error("defaultRequireNamespacedIdentities is true, but the chart treats a missing key as false")
+	}
+	// signer.x509_svid_profile follows the same rule (ADR-0010).
+	if values.Signer.X509SVIDProfile != nil {
+		t.Errorf("%s sets signer.x509_svid_profile; keep it as a comment", path)
+	}
+	if defaultX509SVIDProfile {
+		t.Error("defaultX509SVIDProfile is true, but the chart treats a missing key as false")
 	}
 	for _, tc := range cases {
 		if tc.got == nil {
@@ -288,6 +296,8 @@ func TestRegisterFlagsDefaults(t *testing.T) {
 		{"honor-csr-sans", f.certOpts.HonorCSRSANs, false},
 		// Opt-in until 4.0.0 (ADR-0008).
 		{"require-namespaced-identities", f.certOpts.RequireNamespacedIdentities, defaultRequireNamespacedIdentities},
+		// Opt-in (ADR-0010).
+		{"x509-svid-profile", f.certOpts.X509SVIDProfile, defaultX509SVIDProfile},
 		{"audit-enabled", f.auditEnabled, defaultAuditEnabled},
 		// Raw supplied values are opt-in: by default a record names the keys only.
 		{"audit-record-supplied-values", f.audit.RecordSuppliedValues, false},
@@ -602,6 +612,41 @@ func TestValidateFlagsRejectsTrustDomainWithUnverified(t *testing.T) {
 		t.Fatal("validateFlags() = nil, want a refusal")
 	}
 	for _, want := range []string{"--trust-domain", "--allow-unverified-identities"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("validateFlags() error = %q, want it to contain %q", err, want)
+		}
+	}
+}
+
+// --x509-svid-profile is off by default. A set value reaches the certificate
+// options, alone and with --require-namespaced-identities and --trust-domain.
+func TestX509SVIDProfileFlag(t *testing.T) {
+	if f := parseFlags(t); f.certOpts.X509SVIDProfile {
+		t.Error("--x509-svid-profile defaults to true, want false")
+	}
+	for _, args := range [][]string{
+		{"--x509-svid-profile"},
+		{"--x509-svid-profile=true", "--require-namespaced-identities=true"},
+		{"--x509-svid-profile=true", "--trust-domain=corp.example"},
+	} {
+		f := parseFlags(t, args...)
+		if !f.certOpts.X509SVIDProfile {
+			t.Errorf("%v: X509SVIDProfile = false, want true", args)
+		}
+		if err := validateFlags(f); err != nil {
+			t.Errorf("validateFlags(%v) = %v, want nil", args, err)
+		}
+	}
+}
+
+// --x509-svid-profile and --allow-unverified-identities cannot both be on,
+// and the error names both flags.
+func TestValidateFlagsRejectsX509SVIDProfileWithUnverified(t *testing.T) {
+	err := validateFlags(parseFlags(t, "--x509-svid-profile=true", "--allow-unverified-identities=true"))
+	if err == nil {
+		t.Fatal("validateFlags() = nil, want a refusal")
+	}
+	for _, want := range []string{"--x509-svid-profile", "--allow-unverified-identities"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("validateFlags() error = %q, want it to contain %q", err, want)
 		}

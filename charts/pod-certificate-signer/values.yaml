@@ -179,6 +179,24 @@ signer:
   # included, fails the render.
   # require_namespaced_identities: false
 
+  # Security flag. When true, the signer issues every certificate as an
+  # X.509-SVID leaf: exactly one URI SAN, which is a SPIFFE ID with a path, and
+  # the client and server extended key usages. A workload without a uris
+  # annotation gets the SPIFFE ID of its service account,
+  # spiffe://<trust domain>/ns/<namespace>/sa/<service account>, so it needs no
+  # identity annotation. A request for two URIs, a URI that is not a SPIFFE ID,
+  # or an eku value that is not "client,server" is denied. DNS SANs, the common
+  # name and the key usage do not change. See "X.509-SVID profile" in
+  # docs/configuration.md and docs/adr/0010-x509-svid-leaf-profile.md. Needs an
+  # image released after 3.2.1. The chart renders --x509-svid-profile=true when
+  # this value is true, and no argument otherwise. Off by default.
+  #
+  # The key is not set here on purpose, for the reason given for
+  # require_namespaced_identities. Set it to true or false; any other value,
+  # null included, fails the render. The chart does not render when this value
+  # and allow_unverified_identities are both true.
+  # x509_svid_profile: false
+
   # Deprecated fallback. The signer reads configuration items from the
   # annotations of the pod when spec.unverifiedUserAnnotations of the
   # PodCertificateRequest does not contain them. Enabled by default until
