@@ -447,6 +447,9 @@ var _ = Describe("Manager", Ordered, Serial, func() {
 	// custom-cluster-fqdn with signer.trust_domain set (ADR-0009). The
 	// chart-defaults install that follows removes the value.
 	defineCustomTrustDomainProfileTests()
+	// custom-trust-domain with signer.x509_svid_profile on (ADR-0010). The
+	// chart-defaults install that follows removes both values.
+	defineX509SVIDProfileTests()
 	defineChartDefaultsProfileTests()
 	// The chart defaults with the audit record off. The interpolation-disabled
 	// install that follows sets it back on. See audit_record_test.go.
