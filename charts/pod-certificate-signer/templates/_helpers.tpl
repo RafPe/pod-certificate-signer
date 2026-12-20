@@ -100,17 +100,6 @@ Create the name of the service account to use
 {{- end }}
 
 {{/*
-parseBool prints "true" or "false" for a value, as Go strconv.ParseBool
-reads it for the controller flags: 1, t, T, TRUE, true and True are true.
-Everything else, a missing value included, is false. The chart uses it so that
-a template check reads a value as the controller binary reads the rendered
-flag (a string "false" is false, not a non-empty string).
-*/}}
-{{- define "pod-certificate-signer.parseBool" -}}
-{{- has (toString .) (list "1" "t" "T" "TRUE" "true" "True") -}}
-{{- end -}}
-
-{{/*
 requireNamespacedIdentities prints "true" or "false" for
 signer.require_namespaced_identities. A missing key is false: a release
 installed before 3.2.1 and upgraded with --reuse-values has none, and the
@@ -154,5 +143,29 @@ string or null included, fails the render.
 {{- fail (printf "signer.trust_domain must be 1 to 255 bytes of labels of lowercase ASCII letters, digits, '-' or '_', separated by single dots, with no leading or trailing dot (a SPIFFE trust domain without scheme or port), got %q; remove the key to use the cluster FQDN" $raw) -}}
 {{- end -}}
 {{- $raw -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+allowUnverifiedIdentities prints "true" or "false" for
+signer.allow_unverified_identities. The chart trims surrounding whitespace and
+reads the value as Go strconv.ParseBool does, and the Deployment renders this
+parsed value. So a trailing space cannot hide a conflict check from the chart
+while the binary still reads true. A missing key is false. Any other value
+fails the render.
+*/}}
+{{- define "pod-certificate-signer.allowUnverifiedIdentities" -}}
+{{- if hasKey .Values.signer "allow_unverified_identities" -}}
+{{- $raw := .Values.signer.allow_unverified_identities -}}
+{{- $v := ternary "null" (toString $raw | trim) (kindIs "invalid" $raw) -}}
+{{- if has $v (list "1" "t" "T" "TRUE" "true" "True") -}}
+true
+{{- else if has $v (list "0" "f" "F" "FALSE" "false" "False") -}}
+false
+{{- else -}}
+{{- fail (printf "signer.allow_unverified_identities must be true or false (a Go boolean spelling), got %q" (toString $raw)) -}}
+{{- end -}}
+{{- else -}}
+false
 {{- end -}}
 {{- end -}}

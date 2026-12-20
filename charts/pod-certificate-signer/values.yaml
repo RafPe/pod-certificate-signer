@@ -156,7 +156,8 @@ signer:
   # authorization policy; the chart DNS SAN policy checks syntax. The chart does
   # not render when this value and require_namespaced_identities are both true.
   # See "Identity constraints" in docs/configuration.md. This value sets the
-  # --allow-unverified-identities controller flag.
+  # --allow-unverified-identities controller flag. The chart renders the parsed
+  # value; a spelling that Go strconv.ParseBool does not accept fails the render.
   allow_unverified_identities: false
 
   # Security flag. When true, the signer removes the short forms from the

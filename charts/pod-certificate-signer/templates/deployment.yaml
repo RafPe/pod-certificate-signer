@@ -1,4 +1,5 @@
-{{- $allowUnverified := include "pod-certificate-signer.parseBool" .Values.signer.allow_unverified_identities | eq "true" }}
+{{- $allowUnverifiedValue := include "pod-certificate-signer.allowUnverifiedIdentities" . }}
+{{- $allowUnverified := eq $allowUnverifiedValue "true" }}
 {{- $requireNamespaced := include "pod-certificate-signer.requireNamespacedIdentities" . | eq "true" }}
 {{- if and $allowUnverified $requireNamespaced }}
 {{- fail "signer.allow_unverified_identities and signer.require_namespaced_identities cannot both be true: allow_unverified_identities turns off the verified identity set that require_namespaced_identities limits" }}
@@ -79,7 +80,7 @@ spec:
             - --require-ca-history={{ .Values.signer.require_ca_history }}
             - --enable-annotation-interpolation={{ .Values.signer.enable_annotation_interpolation }}
             - --honor-csr-sans={{ .Values.signer.honor_csr_sans }}
-            - --allow-unverified-identities={{ .Values.signer.allow_unverified_identities }}
+            - --allow-unverified-identities={{ $allowUnverifiedValue }}
             {{- /* Rendered only when true: a 3.2.0 binary (an image pinned to 3.2.0) exits on an unknown flag. */}}
             {{- if $requireNamespaced }}
             - --require-namespaced-identities=true

@@ -6,9 +6,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+
+	appsv1 "k8s.io/api/apps/v1"
+	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 
 	"github.com/rafpe/kubernetes-podcertificate-signer/internal/audit"
 )
@@ -548,17 +552,53 @@ func TestChartRejectsInvalidRequireNamespacedIdentities(t *testing.T) {
 	}
 }
 
-// The existing key keeps the chart 3.2.0 behavior: the chart renders any value
-// verbatim, and the binary parses it. An invalid spelling renders and then
-// stops the controller at start, as it did in 3.2.0.
-func TestChartRendersAllowUnverifiedIdentitiesVerbatim(t *testing.T) {
-	for _, value := range []string{"false", "true", "flase", "False"} {
+// renderedCommand decodes the rendered Deployment and returns the command of
+// its container, as the kubelet passes it to the binary.
+func renderedCommand(t *testing.T, out string) []string {
+	t.Helper()
+	dec := utilyaml.NewYAMLOrJSONDecoder(strings.NewReader(out), 4096)
+	for {
+		var d appsv1.Deployment
+		if err := dec.Decode(&d); err != nil {
+			t.Fatalf("no Deployment in the rendered chart: %v", err)
+		}
+		if d.Kind == "Deployment" {
+			return d.Spec.Template.Spec.Containers[0].Command
+		}
+	}
+}
+
+// signer.allow_unverified_identities is parsed once, as Go strconv.ParseBool
+// reads it after the chart trims surrounding whitespace, and the chart renders
+// the parsed value. A trailing space cannot hide a conflict, and a spelling
+// that is not a boolean fails the render instead of the controller start.
+func TestChartParsesAllowUnverifiedIdentities(t *testing.T) {
+	for value, want := range map[string]string{
+		"false": "false", "true": "true", "False": "false", "TRUE": "true", "1": "true", "0": "false",
+		"true ": "true", " false": "false",
+	} {
 		t.Run(value, func(t *testing.T) {
-			out := renderChart(t, "string:"+allowKey+"="+value)
-			if !strings.Contains(out, "- --allow-unverified-identities="+value+"\n") {
-				t.Errorf("rendered Deployment does not carry --allow-unverified-identities=%s:\n%s", value, out)
+			cmd := renderedCommand(t, renderChart(t, "string:"+allowKey+"="+value))
+			if !slices.Contains(cmd, "--allow-unverified-identities="+want) {
+				t.Errorf("command %q does not carry --allow-unverified-identities=%s", cmd, want)
 			}
 		})
+	}
+	for _, value := range []string{"flase", "yes", "on", ""} {
+		t.Run("invalid "+value, func(t *testing.T) {
+			out, err := renderChartResult(t, "string:"+allowKey+"="+value)
+			if err == nil || !strings.Contains(out, allowKey+" must be true or false") {
+				t.Errorf("helm template error = %v, want a refusal that names %s:\n%s", err, allowKey, out)
+			}
+		})
+	}
+	// A trailing space reaches the binary as true, so the chart refuses the
+	// conflicts as the binary does.
+	for _, other := range []string{"string:" + trustDomainKey + "=corp.example", strictKey + "=true"} {
+		out, err := renderChartResult(t, "string:"+allowKey+"=true ", other)
+		if err == nil {
+			t.Errorf("helm template (%s, allow \"true \") succeeded, want the conflict failure:\n%s", other, out)
+		}
 	}
 }
 
