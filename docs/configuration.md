@@ -390,20 +390,28 @@ and a `cn` equal to an old ID. Its current certificate stays valid until it
 expires. Before you set the flag:
 
 1. Check the name constraints of the signing CA and of every CA above it. A
-   `permittedURIDomains` entry that does not cover the new trust domain makes
-   verifiers refuse the new leaves, although the signer signs them. Change the
-   CA first, or use a second signer release with a suitable CA.
+   verifier accepts a URI SAN only with at least one match in each permitted
+   list that is not empty (`permittedURIDomains`), and no match in an excluded
+   list (`excludedURIDomains`). A CA that permits both trust domains verifies
+   both IDs. A CA whose permitted list is not empty and has no match for the
+   new trust domain, or whose excluded list matches it, makes verifiers refuse
+   the new leaves, although the signer signs them. Change the CA first, or use
+   a second signer release with a suitable CA.
 2. Find the workloads that request a SPIFFE ID in `uris` or `cn`.
 3. Check whether another cluster or signer issues the same old ID, for example
    a second install with `cluster.local`. A verifier that accepts that ID
    during the move accepts both issuers.
 4. Map each old and new full ID to the CA and the trust bundle that may issue
    it. With a second signer release, each trust domain has its own CA and its
-   own ClusterTrustBundle.
+   own ClusterTrustBundle. Stage the trust bundle of the new signer in each
+   verifier before the first workload moves.
 5. Configure each verifier to accept both full IDs, each with the bundle of
    its issuer.
 6. Change the workload values and the signer together, or move the workloads
-   to a second signer release.
+   to a second signer release. The annotation keys start with the signer name
+   (`<signer name>-uris`, `<signer name>-cn` and the others), so they change
+   with it. Rename each key together with the projected volume: the new signer
+   denies an old key such as `example.org/signer-uris` as an unrecognized key.
 7. Move one client and one server first. Check that the new client connects
    to an old server and an old client to the new server.
 8. Remove the old ID from the verifiers after the last certificate with the old

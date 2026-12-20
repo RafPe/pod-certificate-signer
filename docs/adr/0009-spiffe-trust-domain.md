@@ -48,8 +48,10 @@ Add an optional flag `--trust-domain` and the Helm value `signer.trust_domain`.
   when the key is missing.
 - **Set.** The two SPIFFE IDs of the verified set use the trust domain as
   authority: `spiffe://<trust domain>/ns/<ns>/sa/<sa>` and
-  `spiffe://<trust domain>/ns/<ns>/pod/<pod>`. The IDs with the cluster FQDN
-  leave the set. The signer does not keep them as aliases.
+  `spiffe://<trust domain>/ns/<ns>/pod/<pod>`. When the authority changes
+  (a trust domain other than the cluster FQDN), the IDs with the cluster FQDN
+  leave the set. The signer does not keep them as aliases. A trust domain equal
+  to the cluster FQDN leaves the IDs as they are.
 - **Unchanged.** The full DNS names (`<pod>.<ns>.pod.<fqdn>`,
   `<pod>.<ns>.svc.<fqdn>`), the DNS SAN admission policy, the strict-mode
   cluster FQDN check of ADR-0008 and the meaning of `${cluster.fqdn}` keep the
@@ -130,18 +132,22 @@ The flag is opt-in, so the change is a feature (`release/minor`).
   independent clusters different trust domains and different CAs.
 * Neutral: the trust domain changes no CA, no key and no ClusterTrustBundle.
   A verifier binds the trust domain to the CA of this signer itself.
-* Bad: a CA with URI name constraints (`permittedURIDomains`) that do not
-  cover the new trust domain still signs the leaf, but a verifier that checks
-  the chain refuses it. A change of the trust domain can need a new CA.
+* Bad: a CA with URI name constraints whose permitted list is not empty and
+  does not match the new trust domain, or whose excluded list matches it,
+  still signs the leaf, but a verifier that checks the chain refuses it. A
+  change of the trust domain can need a new CA.
 
 ## Migration
 
 1. **Check the CA.** Read the name constraints of the signing CA and of every
-   CA above it. A `permittedURIDomains` entry that does not cover the new trust
-   domain, or an `excludedURIDomains` entry that covers it, makes verifiers
-   refuse the new leaves. The signer does not check this. Change the CA first,
-   or use a second signer release with a CA whose constraints allow the new
-   trust domain.
+   CA above it. A verifier accepts a URI SAN only with at least one match in
+   each permitted list that is not empty (`permittedURIDomains`), and no match
+   in an excluded list (`excludedURIDomains`). A CA that permits both trust
+   domains therefore verifies both IDs. A CA whose permitted list is not empty
+   and has no match for the new trust domain, or whose excluded list matches
+   it, makes verifiers refuse the new leaves. The signer does not check this.
+   Change the CA first, or use a second signer release with a CA whose
+   constraints allow the new trust domain.
 2. **Find every workload that requests a SPIFFE ID:** the `uris` value, a `cn`
    value that equals a SPIFFE ID, literal values and values with
    `${cluster.fqdn}`, in `spec.unverifiedUserAnnotations` and in the deprecated
@@ -156,7 +162,12 @@ The flag is opt-in, so the change is a feature (`release/minor`).
    issue it. With one signer release, both trust domains map to the CA of this
    signer. With a second signer release, each trust domain maps to its own CA
    and its own ClusterTrustBundle, and the workloads need the new signer name
-   in their projected volumes.
+   in their projected volumes. The annotation keys start with the signer name
+   (`<signer name>-uris`, `<signer name>-cn` and the others), so they change
+   with it. Rename each key together with the projected volume: the new signer
+   denies an old key such as `example.org/signer-uris` as an unrecognized key.
+   Stage the trust bundle of the new signer in each verifier before the first
+   workload moves.
 5. **Configure each verifier** to accept the old and the new ID with the
    bundle of its issuer. Authorize the full IDs, not only the trust domain.
 6. **Change the workloads and the signer together.** A workload that requests
