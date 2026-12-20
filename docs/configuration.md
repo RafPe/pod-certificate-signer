@@ -39,8 +39,8 @@ signer name, and the suffix is the configuration item:
 | `-cn` | No | pod name | Common name. Must be in the verified identity set, or, while `--require-namespaced-identities` is off, equal to the default common name. `--allow-unverified-identities` turns this check off. Maximum 64 characters (RFC 5280). The default is empty when the pod name is longer than 64 characters. With `--require-namespaced-identities` there is no default common name. |
 | `-san` | No | `<pod>.<ns>.pod.<fqdn>,<pod>.<ns>.svc.<fqdn>` | Comma-separated DNS SANs. Subject to the identity constraints. The signer omits the default when a label of the pod name is longer than 63 characters. |
 | `-ip-san` | No | *(empty)* | Comma-separated IP SANs. An IP address has no verified derivation, so the signer **denies it by default**. It requires `--allow-unverified-identities`. |
-| `-eku` | No | `server` | Extended key usage. The tokens are `server`, `client`, or both. Add `client` to request client authentication. |
-| `-uris` | No | *(empty)* | Comma-separated URI SANs, for example SPIFFE IDs. Subject to the identity constraints. |
+| `-eku` | No | `server` | Extended key usage. The tokens are `server`, `client`, or both. Add `client` to request client authentication. With `--x509-svid-profile` the default is `client,server`, and a value that is not both is denied. |
+| `-uris` | No | *(empty)* | Comma-separated URI SANs, for example SPIFFE IDs. Subject to the identity constraints. With `--x509-svid-profile` the default is the service-account SPIFFE ID, and the value must be exactly one SPIFFE ID of the pod. |
 | `-duration` | No | `24h` | Certificate lifetime. Minimum `1h`. Maximum is the `maxExpirationSeconds` of the request. The signer reduces the default to that maximum, but denies an explicit value above it. |
 | `-refresh` | No | `15m` | Refresh hint (`beginRefreshAt`). Minimum `10m`. Maximum is the duration minus `10m`. |
 
@@ -296,7 +296,10 @@ values of the request when it is off.
 
 The controller also does not start with `--trust-domain` and
 `--allow-unverified-identities` on together, and the chart does not render
-with `signer.trust_domain` and `signer.allow_unverified_identities: true`.
+with `signer.trust_domain` and `signer.allow_unverified_identities: true`. The
+same applies to `--x509-svid-profile` (Helm `signer.x509_svid_profile: true`).
+`--x509-svid-profile` and `--require-namespaced-identities` are independent:
+each of the four combinations starts.
 
 The controller does not start with `--require-namespaced-identities` on when
 the cluster FQDN ends in a `pod` or `svc` label. With the flag off, it starts
@@ -426,6 +429,66 @@ Give independent clusters different trust domains and different CAs. Two
 clusters with the same trust domain issue the same IDs when their workloads
 request them. [ADR-0009](adr/0009-spiffe-trust-domain.md) records the decision
 and the alternatives.
+
+### X.509-SVID profile
+
+`--x509-svid-profile` (Helm `signer.x509_svid_profile`) makes every issued
+certificate an X.509-SVID leaf. It is off by default. With the flag off,
+nothing changes.
+
+| | Flag off (default) | Flag on |
+| --- | --- | --- |
+| No `uris` annotation | no URI SAN | one URI SAN: `spiffe://<td>/ns/<ns>/sa/<sa>` |
+| `uris` with one SPIFFE ID of the pod | issued | issued |
+| `uris` with two URIs, or one URI two times | issued when each is in the set | denied |
+| `uris` with a URI that is not a SPIFFE ID with a path | issued when it is in the set | denied |
+| No `eku` annotation | `serverAuth` | `clientAuth` and `serverAuth` |
+| `eku: client` or `eku: server` | issued | denied |
+| Request without a service account name and without `uris` | issued without a URI SAN | denied |
+| DNS SANs, common name, key usage | unchanged | unchanged |
+
+`<td>` is the trust domain of [SPIFFE trust domain](#spiffe-trust-domain): the
+`--trust-domain` value, else the effective `--cluster-fqdn`. The added ID is
+the same string as the service-account ID in the verified identity set, so a
+workload needs no identity annotation.
+
+- **Allowed URIs.** A requested URI must be one of the two SPIFFE IDs of the
+  verified identity set: the service-account ID or the pod ID. The profile does
+  not exclude the pod ID. Without a service account name, the signer does not
+  use the pod ID as the default. The request is denied.
+- **SPIFFE ID syntax.** The URI has the `spiffe` scheme, a trust domain and a
+  non-root path. Each path segment holds only letters, digits, `.`, `-` and
+  `_`. The signer denies user information, a port, a query, a fragment, percent
+  encoding, an empty segment and a dot segment.
+- **Denials.** The denial message names the annotation and the rule, for
+  example `annotation "example.org/signer-eku": --x509-svid-profile requires the
+  extended key usages client and server`.
+- **Order of checks.** The signer checks the final certificate against the
+  profile before the SAN check of `--require-namespaced-identities`. With both
+  flags on, the added URI SAN satisfies that check, also for a pod whose name
+  has a label over 63 characters and so has no default DNS SAN.
+- **Not supported.** `--allow-unverified-identities` together with the flag.
+  The flag needs an image released after 3.2.1. An older image exits on the
+  unknown flag.
+
+**Why the signer enforces it.** The X.509-SVID standard allows exactly one URI
+SAN and requires both usages when the extended key usage is present.
+Consumers do not agree: go-spiffe 2.11.0 rejects zero or two URI SANs and
+ignores the extended key usage, OpenSSL enforces the usage, and the Envoy
+1.40.2 SPIFFE validator uses the first URI SAN. Only the issuer can make one
+leaf safe for all three.
+
+**Turning it on.** A workload that requests two URIs, one usage or a URI that
+is not a SPIFFE ID is denied at its next renewal. Its current certificate stays
+valid until it expires. Before you set the flag, find the workloads with a
+`uris` or `eku` value in `spec.unverifiedUserAnnotations` and in the deprecated
+pod annotations. Remove the values or change them to one SPIFFE ID and
+`client,server`. To run SVIDs and other certificates side by side, run a second
+signer release with its own signer name and CA. Use
+[`examples/workload-pod-x509-svid.yaml`](https://github.com/rafpe/pod-certificate-signer/blob/main/examples/workload-pod-x509-svid.yaml)
+for a workload without an identity annotation.
+[ADR-0010](adr/0010-x509-svid-leaf-profile.md) records the decision and the
+alternatives.
 
 ### Limits of the comparison
 
@@ -681,7 +744,8 @@ The controller does these validations by default:
    - The refresh hint is in the `beginRefreshAt` range: a minimum of `10m`, and a
      maximum of the certificate duration minus `10m`.
    - `eku` accepts `client`, `server`, or both. An unknown token denies the
-     request. The default is only `serverAuth`. Certificates for non-RSA keys
+     request. The default is only `serverAuth`. With `--x509-svid-profile` the
+     default is `clientAuth` and `serverAuth`, and only both are accepted. Certificates for non-RSA keys
      have only the `digitalSignature` key usage. Certificates for RSA keys also
      have `keyEncipherment`.
    - Each selected DNS SAN is a DNS-1123 subdomain. Each label has a maximum of
@@ -756,6 +820,11 @@ directly.
         instead of starting with an empty previous-CA history. Off by default;
         turn it on once the bundle has been published (see ADR-0004).
   -signer-name string         Only sign requests with this .spec.signerName. Required.
+  -x509-svid-profile
+        Issue every certificate as an X.509-SVID leaf: one URI SAN (by default
+        the service-account SPIFFE ID) and the client and server extended key
+        usages (see "X.509-SVID profile" in docs/configuration.md). Off by
+        default.
   -trust-domain value
         SPIFFE trust domain of the two SPIFFE IDs in the verified identity set
         (see "SPIFFE trust domain" in docs/configuration.md). Unset by default:

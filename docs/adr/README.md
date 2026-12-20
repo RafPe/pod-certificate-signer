@@ -36,6 +36,7 @@ when a change needs an ADR and how a maintainer reviews it.
 | [0007](0007-issuance-audit-record.md) | Write a best-effort issuance audit record to stdout | Proposed | Not released |
 | [0008](0008-single-label-short-identity-forms.md) | Restrict the short identity forms now, and make namespace-bound identities the 4.0.0 default | Accepted | 3.2.1 |
 | [0009](0009-spiffe-trust-domain.md) | Set the SPIFFE trust domain apart from the cluster FQDN with `--trust-domain` | Proposed | Not released |
+| [0010](0010-x509-svid-leaf-profile.md) | Issue X.509-SVID leaves with the opt-in flag `--x509-svid-profile` | Proposed | Not released |
 
 Next: read [CONTRIBUTING.md](../../CONTRIBUTING.md#when-an-adr-is-required) to
 find out when a change needs a new ADR.

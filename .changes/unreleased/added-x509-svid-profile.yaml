@@ -1,0 +1,2 @@
+kind: Added
+body: Added the opt-in `--x509-svid-profile` flag (Helm `signer.x509_svid_profile`) that issues every certificate as an X.509-SVID leaf with one SPIFFE ID URI SAN and the client and server extended key usages; without a `uris` annotation the signer adds the service-account SPIFFE ID, and a request for two URIs, a URI that is not a SPIFFE ID or one usage is denied (ADR-0010).
