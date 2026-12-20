@@ -218,8 +218,8 @@ them.
       go-spiffe 2.11.0 `x509svid.ParseAndVerify` and `openssl verify -purpose
       sslserver` and `-purpose sslclient` accept, and a request for client only
       is denied.
-- [ ] Kind admission specs: both policy examples judge dry-run pod creates,
-      also for a projection without annotations.
+- [x] Kind admission specs (Kubernetes 1.37, 2026-12-20): both policy examples
+      judge dry-run pod creates, also for a projection without annotations.
 
 ## Alternatives Considered
 
