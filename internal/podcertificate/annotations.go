@@ -630,9 +630,8 @@ func (r *annotationResolver) duration(suffix AnnotationSuffix, def time.Duration
 	*field = source
 	d, err := time.ParseDuration(value)
 	if err != nil {
-		// The time package error repeats the whole value, so the denial
-		// states the rule and quotes the value once.
-		return 0, r.annotationError(suffix, fmt.Errorf("invalid duration (want a Go duration such as 24h or 90m): %s", outcome.QuoteValue(value)))
+		return 0, r.annotationError(suffix, fmt.Errorf("invalid duration (%s; want a Go duration such as 24h or 90m): %s",
+			durationParseCause(err), outcome.QuoteValue(value)))
 	}
 	return d, nil
 }
@@ -719,4 +718,21 @@ func uriParseCause(err error) string {
 		err = urlErr.Err
 	}
 	return outcome.TruncateMessage(err.Error(), uriParseCauseMaxBytes)
+}
+
+// durationParseCauseMaxBytes bounds the parser cause in a duration denial.
+const durationParseCauseMaxBytes = 64
+
+// durationParseCause returns the cause category of a time.ParseDuration
+// error, such as `unknown unit "q"` or "missing unit", without the copy of
+// the whole value that the time package appends. The unit can be long, so the
+// cause is cut at durationParseCauseMaxBytes.
+func durationParseCause(err error) string {
+	msg := strings.TrimPrefix(err.Error(), "time: ")
+	// The time package quotes the value, so an unescaped ` in duration "`
+	// only separates the cause from that copy.
+	if cause, _, found := strings.Cut(msg, ` in duration "`); found {
+		return outcome.TruncateMessage(cause, durationParseCauseMaxBytes)
+	}
+	return "invalid duration syntax"
 }

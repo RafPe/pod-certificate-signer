@@ -93,8 +93,10 @@ Add an optional flag `--trust-domain` and the Helm value `signer.trust_domain`.
   quotes the requested value. The quote holds at most 256 bytes of escaped
   text, cut after a whole escape sequence and followed by the full length of
   the value. A parser cause does not repeat the value: a URI denial keeps the
-  `url.Error` cause without its copy of the input, cut at 128 bytes, and a
-  duration denial states the rule without the `time` package error. The
+  `url.Error` cause without its copy of the input, cut at 128 bytes. A
+  duration denial keeps the cause category of the `time` package error, such
+  as `unknown unit "q"` or `missing unit`, cut at 64 bytes and without its copy
+  of the input. The
   controller caps every condition message at the
   32,768-byte API limit (`outcome.ConditionMessage`) and every event note at
   1,024 bytes (`outcome.EventNote`), so a long value cannot make the status

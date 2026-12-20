@@ -4,6 +4,7 @@ import (
 	"context"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -428,5 +429,39 @@ func TestNamespacedURIHintWithoutCandidates(t *testing.T) {
 	hint := r.namespacedHint(fieldURIs)
 	if strings.HasSuffix(strings.TrimSpace(hint), "with") || !strings.Contains(hint, "remove") {
 		t.Errorf("hint = %q, want it to tell the requester to remove the uris annotation", hint)
+	}
+}
+
+// A duration denial keeps the cause category of the parser, so a value whose
+// excerpt hides the bad suffix still says what is wrong. The cause comes
+// before the excerpt and does not repeat the value.
+func TestDurationDenialKeepsTheParserCause(t *testing.T) {
+	prefix := strings.Repeat("1s", 150)
+	cases := map[string]string{
+		prefix + "1q":                  `unknown unit "q"`,
+		prefix + "11":                  "missing unit",
+		"--1h":                         "invalid duration syntax",
+		"1" + strings.Repeat("x", 500): `unknown unit "xxx`,
+	}
+	messages := map[string]bool{}
+	for value, cause := range cases {
+		config, err := buildConfig(t, pathRequest, "web", "prod", "api", "-duration", value, Options{})
+		requireDenial(t, config, err, cause)
+		msg := err.Error()
+		quoted := strconv.Quote(value)
+		head := quoted[:min(len(quoted), 24)]
+		if strings.Index(msg, cause) > strings.Index(msg, head) {
+			t.Errorf("denial %q names the cause after the quoted value", msg)
+		}
+		if n := strings.Count(msg, head); n != 1 {
+			t.Errorf("denial quotes the value %d times: %q", n, msg)
+		}
+		if len(msg) > 600 {
+			t.Errorf("denial is %d bytes, want a bounded cause and excerpt", len(msg))
+		}
+		messages[msg] = true
+	}
+	if len(messages) != len(cases) {
+		t.Errorf("%d different denials for %d values, want one each", len(messages), len(cases))
 	}
 }

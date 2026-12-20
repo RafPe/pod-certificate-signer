@@ -134,14 +134,14 @@ func defineEscapeHatchInvariantTests() {
 				userAnnotations: map[string]string{
 					signerName + "-duration": "2 hours",
 				},
-			}, `invalid duration (want a Go duration such as 24h or 90m): "2 hours"`),
+			}, `invalid duration (unknown unit " hours"; want a Go duration such as 24h or 90m): "2 hours"`),
 
 			Entry("an unparseable refresh window", certTestPod{
 				name: "pcs-hatch-bad-refresh",
 				userAnnotations: map[string]string{
 					signerName + "-refresh": "soon",
 				},
-			}, `invalid duration (want a Go duration such as 24h or 90m): "soon"`),
+			}, `invalid duration (invalid duration syntax; want a Go duration such as 24h or 90m): "soon"`),
 		)
 	})
 }
