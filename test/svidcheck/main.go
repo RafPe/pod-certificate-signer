@@ -41,6 +41,7 @@ func verify(trustDomain, chainPath, bundlePath string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("bundle: %w", err)
 	}
+	//nolint:gosec // G304: the e2e suite passes a path in its own temporary directory; test tool only.
 	data, err := os.ReadFile(chainPath)
 	if err != nil {
 		return "", fmt.Errorf("chain: %w", err)
