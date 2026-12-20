@@ -197,8 +197,9 @@ signer:
   #
   # The key is not set here on purpose, for the reason given for
   # require_namespaced_identities. Set it to a Go boolean spelling (true, false,
-  # 1, 0, t, f, T, F, TRUE, FALSE, True, False); any other value, null included,
-  # fails the render. The chart does not render when this value and
+  # 1, 0, t, f, T, F, TRUE, FALSE, True, False). The chart does not trim the
+  # value: whitespace on either side fails the render, as it fails the Go flag.
+  # Any other value, null included, fails the render. The chart does not render when this value and
   # allow_unverified_identities are both true.
   # x509_svid_profile: false
 

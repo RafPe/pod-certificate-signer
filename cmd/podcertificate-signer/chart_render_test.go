@@ -769,6 +769,34 @@ func TestDeploymentRendersX509SVIDProfile(t *testing.T) {
 	}
 }
 
+// The chart accepts exactly the strings that the Go flag accepts for
+// --x509-svid-profile, with the rules of allow_unverified_identities: no trim,
+// so a string with whitespace on either side fails the render as it fails the
+// Go flag. A true value renders the argument, a false value renders none.
+func TestChartParsesX509SVIDProfile(t *testing.T) {
+	values := []string{
+		"1", "t", "T", "TRUE", "true", "True", "0", "f", "F", "FALSE", "false", "False",
+		" true", "true ", "\ttrue", "true\t", "\u00a0true", "true\u00a0", " false", "false\t",
+		"flase", "yes", "on", "TrUe", "1.0", "",
+	}
+	for _, value := range values {
+		t.Run(strconv.Quote(value), func(t *testing.T) {
+			want, parseErr := strconv.ParseBool(value)
+			out, err := renderChartResult(t, "string:"+profileKey+"="+value)
+			if parseErr != nil {
+				if err == nil || !strings.Contains(out, profileKey+" must be true or false") {
+					t.Errorf("helm template error = %v, want a refusal that names %s:\n%s", err, profileKey, out)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("helm template failed: %v\n%s", err, out)
+			}
+			checkProfileFlag(t, out, want)
+		})
+	}
+}
+
 // A present value that is not a Go boolean spelling fails the render and
 // names the key, null included.
 func TestChartRejectsInvalidX509SVIDProfile(t *testing.T) {
