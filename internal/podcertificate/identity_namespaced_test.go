@@ -232,7 +232,7 @@ func TestNamespacedIdentitiesDefaultCertificate(t *testing.T) {
 			if !reflect.DeepEqual(config.DNSNames, want) {
 				t.Errorf("DNSNames = %v, want %v", config.DNSNames, want)
 			}
-			strictSet := verifiedIdentities(pcr, DefaultClusterFQDN, true)
+			strictSet := verifiedIdentities(pcr, DefaultClusterFQDN, DefaultClusterFQDN, true)
 			for _, name := range config.DNSNames {
 				if _, ok := strictSet[name]; !ok {
 					t.Errorf("DNS name %q is not in the namespace-bound set", name)
@@ -270,7 +270,7 @@ func TestNamespacedIdentitiesLongLabel(t *testing.T) {
 func TestNamespacedVerifiedIdentitiesSet(t *testing.T) {
 	pcr, _ := dottedRequest("web", "prod", "api", nil)
 	got := slices.Sorted(func(yield func(string) bool) {
-		for k := range verifiedIdentities(pcr, DefaultClusterFQDN, true) {
+		for k := range verifiedIdentities(pcr, DefaultClusterFQDN, DefaultClusterFQDN, true) {
 			if !yield(k) {
 				return
 			}
@@ -712,8 +712,8 @@ func testResolver(podName, ns, sa string, interpolation bool) *annotationResolve
 	return &annotationResolver{
 		pcr: pcr, pod: pod, csr: testCSR(nil), signerName: testSignerName,
 		vars: interpolationVars(pcr, DefaultClusterFQDN), opts: opts,
-		verified: verifiedIdentities(pcr, DefaultClusterFQDN, true),
-		short:    shortIdentities(pcr, DefaultClusterFQDN),
+		verified: verifiedIdentities(pcr, DefaultClusterFQDN, DefaultClusterFQDN, true),
+		short:    shortIdentities(pcr, DefaultClusterFQDN, DefaultClusterFQDN),
 	}
 }
 

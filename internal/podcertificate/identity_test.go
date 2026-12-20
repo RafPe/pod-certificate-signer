@@ -494,7 +494,7 @@ func TestVerifiedIdentitiesSet(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			pcr, _ := dottedRequest(tc.pod, "prod", tc.sa, nil)
-			if got := keys(verifiedIdentities(pcr, DefaultClusterFQDN, false)); !reflect.DeepEqual(got, tc.want) {
+			if got := keys(verifiedIdentities(pcr, DefaultClusterFQDN, DefaultClusterFQDN, false)); !reflect.DeepEqual(got, tc.want) {
 				t.Errorf("verifiedIdentities = %v, want %v", got, tc.want)
 			}
 		})

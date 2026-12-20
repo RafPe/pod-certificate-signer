@@ -329,11 +329,20 @@ func (r *annotationResolver) namespacedSuggestions(field string) []suggestion {
 	var out []suggestion
 	switch field {
 	case fieldURIs:
-		for _, p := range []string{
-			"spiffe://${cluster.fqdn}/ns/${pod.namespace}/sa/${pod.serviceAccountName}",
-			"spiffe://${cluster.fqdn}/ns/${pod.namespace}/pod/${pod.name}",
-		} {
-			out = append(out, r.suggest(p))
+		// The SPIFFE IDs come from the same candidates as the verified set,
+		// so a hint proposes exactly the IDs that the set holds (ADR-0009).
+		// No placeholder expands to a trust domain that is set apart from
+		// the cluster FQDN, so then the hint holds the trust domain itself.
+		authority := "${cluster.fqdn}"
+		if r.opts.TrustDomain != "" {
+			authority = r.opts.TrustDomain
+		}
+		for _, id := range spiffeIDCandidates(r.pcr, r.opts.EffectiveTrustDomain()) {
+			if r.opts.EnableInterpolation {
+				out = append(out, suggestion{shown: id.placeholder(authority), resolved: id.String()})
+			} else {
+				out = append(out, suggestion{shown: id.String(), resolved: id.String()})
+			}
 		}
 	case fieldCN:
 		s := r.suggest("${pod.name}.${pod.namespace}.svc.${cluster.fqdn}")
@@ -407,8 +416,11 @@ func (r *annotationResolver) noValidDNSHint(field, uris string) string {
 // DNS SANs were omitted for a pod-name label over 63 characters, so no DNS
 // name of the pod is valid and only a URI SAN can help.
 func (r *annotationResolver) noSANHint() string {
-	return "the pod name has a label over 63 characters, so set the uris annotation to " +
-		joinShown(r.namespacedSuggestions(fieldURIs)[:1])
+	uris := r.namespacedSuggestions(fieldURIs)
+	if len(uris) == 0 {
+		return "the pod name has a label over 63 characters, and the request has no SPIFFE ID to propose"
+	}
+	return "the pod name has a label over 63 characters, so set the uris annotation to " + joinShown(uris[:1])
 }
 
 // eventNoteMaxBytes is the Kubernetes limit for the note of an events.k8s.io/v1
