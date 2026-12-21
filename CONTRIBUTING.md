@@ -42,6 +42,18 @@ Kubernetes 1.37 node image. In Kubernetes 1.37, the `PodCertificateRequest` and
 `ClusterTrustBundle` APIs are GA in `certificates.k8s.io/v1`. The API server
 serves them by default.
 
+The PR, release and nightly E2E workflows test Kubernetes 1.37.0 and 1.38.0.
+Local runs default to 1.37.0. To test 1.38.0 with the `PodCertificateMLDSA`
+feature gate enabled, run the following command.
+
+```sh
+make test-e2e KIND_CONFIG_E2E=kind/kind-config-mldsa.yaml
+```
+
+The same override works with `make test-e2e-nightly`. Use a fresh cluster
+name with `KIND_CLUSTER_E2E` if a test cluster already exists. The target
+reuses an existing cluster without applying the config and deletes it on exit.
+
 | Target                 | What it does                                                          |
 | ---------------------- | --------------------------------------------------------------------- |
 | `make kind-start`      | Create the local dev cluster (`pcs-dev`)                               |
@@ -98,8 +110,8 @@ procedure.
 
 A skipped job counts as passed for a required check. So the `main` ruleset
 requires the commit status `gate:e2e`, not the job `test:e2e`. The gate job in
-`test-e2e.yml` sets it to pending, and the e2e job sets it to success or
-failure. Release PRs (label `autorelease: pending`) run e2e without the label.
+`test-e2e.yml` sets it to pending, and the report job sets it to success only
+when both Kubernetes versions pass. Release PRs (label `autorelease: pending`) run e2e without the label.
 Dependabot adds `ci/e2e` to gomod (`/`) and docker updates. A PR from a fork
 cannot post the status, and `review:approve` never approves it. A maintainer
 adds the label, checks the e2e result and merges with the ruleset bypass.

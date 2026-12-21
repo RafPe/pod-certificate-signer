@@ -95,13 +95,9 @@ const caPropagationTimeout = 5 * time.Minute
 // rotation lands is arbitrary, so a 5-minute bound failed a large fraction of
 // runs rather than all of them. 8 minutes is 6 plus headroom.
 //
-// The 5-minute wait applies to kubelet before v1.38. The suite runs on
-// kindest/node:v1.37.0 (kind/kind-config.yaml). Upstream fixed the missing
-// invalidation in https://github.com/kubernetes/kubernetes/pull/141459,
-// which is in tag v1.38.0-beta.0 and not in the 1.37 branch (as of
-// 2026-11-16). When the suite moves to a v1.38 node, this bound can go down to
-// about one sync period plus headroom. Measure a few runs on that node before
-// lowering it.
+// Keep the 5-minute cache allowance while the matrix includes v1.37.0.
+// From v1.38, kubelet invalidates the entry when the bundle changes.
+// See https://github.com/kubernetes/kubernetes/pull/141459.
 //
 // Do not "fix" a failure here by switching the fixture to the signerName form.
 // That converges in about one sync period because the informer does invalidate
