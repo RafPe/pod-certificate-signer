@@ -137,7 +137,7 @@ what the signer compares for each field, input path and flag, its exceptions,
 its limits, and the containment steps for certificates that are already signed.
 [ADR-0001](docs/adr/0001-verified-identity-allowlist-boundary.md),
 [ADR-0008](docs/adr/0008-single-label-short-identity-forms.md) and
-[ADR-0009](docs/adr/0009-spiffe-trust-domain.md) (proposed) and
+[ADR-0009](docs/adr/0009-spiffe-trust-domain.md) and
 [ADR-0010](docs/adr/0010-x509-svid-leaf-profile.md) record the
 decisions.
 
