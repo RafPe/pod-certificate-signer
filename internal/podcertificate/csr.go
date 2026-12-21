@@ -58,7 +58,7 @@ func publicKeyAlgorithm(publicKey crypto.PublicKey) (x509.PublicKeyAlgorithm, er
 		return x509.ECDSA, nil
 	case ed25519.PublicKey:
 		return x509.Ed25519, nil
-	case *mldsa.PublicKey: // ADR-0009
+	case *mldsa.PublicKey: // ADR-0011
 		return x509.MLDSA, nil
 	default:
 		return 0, fmt.Errorf("unsupported public key type: %T", publicKey)
