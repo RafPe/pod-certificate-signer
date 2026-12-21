@@ -137,7 +137,8 @@ what the signer compares for each field, input path and flag, its exceptions,
 its limits, and the containment steps for certificates that are already signed.
 [ADR-0001](docs/adr/0001-verified-identity-allowlist-boundary.md),
 [ADR-0008](docs/adr/0008-single-label-short-identity-forms.md) and
-[ADR-0009](docs/adr/0009-spiffe-trust-domain.md) (proposed) record the
+[ADR-0009](docs/adr/0009-spiffe-trust-domain.md) and
+[ADR-0010](docs/adr/0010-x509-svid-leaf-profile.md) record the
 decisions.
 
 Residual exposure, and how to limit it:
@@ -153,6 +154,21 @@ Residual exposure, and how to limit it:
   different trust domains and different CAs. The controller does not start
   with the flag and `--allow-unverified-identities`. See "SPIFFE trust domain" in
   [docs/configuration.md](docs/configuration.md#spiffe-trust-domain).
+- **Without `--x509-svid-profile` (the default), a certificate is not always an
+  X.509-SVID leaf.** A request can get two URI SANs or one extended key usage.
+  go-spiffe rejects two URI SANs and ignores the usage, and Envoy uses the
+  first URI SAN. Turn the flag on when verifiers rely on the SPIFFE ID. Then
+  each certificate has one SPIFFE ID and both usages. A service-account SPIFFE
+  ID names the account, not the pod: each pod of the account gets the same ID.
+  See "X.509-SVID profile" in
+  [docs/configuration.md](docs/configuration.md#x509-svid-profile).
+- **With `--x509-svid-profile` on, a projection that asks for no usage gets
+  client authentication.** A `podCertificate` projection without an `eku` key
+  gets `clientAuth` and `serverAuth`, also in a namespace that an EKU admission
+  policy treats as server-only. Before you turn the flag on, limit which
+  namespaces and service accounts may use the signer with
+  `examples/validating-admission-policy-x509-svid.yaml`, and keep server-only
+  tenants on a signer release without the flag.
 - **`${...}` interpolation** resolves only from request fields that
   kube-apiserver verifies (`pod.name`, `pod.namespace`, `pod.uid`,
   `pod.serviceAccountName`, `node.name`). It also resolves the

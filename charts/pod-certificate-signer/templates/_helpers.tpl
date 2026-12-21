@@ -169,3 +169,27 @@ false
 false
 {{- end -}}
 {{- end -}}
+
+{{/*
+x509SVIDProfile prints "true" or "false" for signer.x509_svid_profile, with
+the rules of allowUnverifiedIdentities: the chart accepts exactly the spellings
+that Go strconv.ParseBool accepts (1 t T TRUE true True 0 f F FALSE false
+False), without a trim, so a string with whitespace on either side fails the
+render, as it fails the Go flag. A missing key is false. Any other value, null
+included, fails the render (ADR-0010).
+*/}}
+{{- define "pod-certificate-signer.x509SVIDProfile" -}}
+{{- if hasKey .Values.signer "x509_svid_profile" -}}
+{{- $raw := .Values.signer.x509_svid_profile -}}
+{{- $v := ternary "null" (toString $raw) (kindIs "invalid" $raw) -}}
+{{- if has $v (list "1" "t" "T" "TRUE" "true" "True") -}}
+true
+{{- else if has $v (list "0" "f" "F" "FALSE" "false" "False") -}}
+false
+{{- else -}}
+{{- fail (printf "signer.x509_svid_profile must be true or false (a Go boolean spelling), got %q" $v) -}}
+{{- end -}}
+{{- else -}}
+false
+{{- end -}}
+{{- end -}}

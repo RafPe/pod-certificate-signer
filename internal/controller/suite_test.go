@@ -63,6 +63,10 @@ const (
 	testTrustDomainSignerName = "example.com/envtest-trust-domain-signer"
 	testTrustDomain           = "corp.example"
 
+	// testX509SVIDSignerName is the signer of a third reconciler that runs
+	// with the X.509-SVID profile and strict mode (ADR-0010).
+	testX509SVIDSignerName = "example.com/envtest-x509-svid-signer"
+
 	// testNamespace is where the suite creates its pods and requests.
 	testNamespace = "default"
 
@@ -122,6 +126,9 @@ var _ = BeforeSuite(func() {
 	By("starting a second controller with a SPIFFE trust domain")
 	startTestManager(testTrustDomainSignerName, podcertificate.Options{
 		ClusterFQDN: "cluster.local", TrustDomain: testTrustDomain, EnableInterpolation: true})
+	By("starting a third controller with the X.509-SVID profile and strict mode")
+	startTestManager(testX509SVIDSignerName, podcertificate.Options{
+		ClusterFQDN: "cluster.local", X509SVIDProfile: true, RequireNamespacedIdentities: true})
 })
 
 var _ = AfterSuite(func() {

@@ -1,10 +1,12 @@
 ---
-status: proposed
-date: 2026-12-20
+status: accepted
+date: 2026-12-21
 decision-makers: RafPe
 ---
 
 # Set the SPIFFE trust domain apart from the cluster FQDN with `--trust-domain`
+
+Status note: the maintainer accepted the final implementation on 2026-12-21.
 
 "Identity constraints" in
 [docs/configuration.md](../configuration.md#spiffe-trust-domain) is the

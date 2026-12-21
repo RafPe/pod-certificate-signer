@@ -74,6 +74,14 @@ type Options struct {
 	// set does not hold. It changes new issuance only. Off by default until
 	// 4.0.0. See ADR-0008.
 	RequireNamespacedIdentities bool
+	// X509SVIDProfile makes every issued certificate an X.509-SVID leaf:
+	// exactly one URI SAN, which is a SPIFFE ID with a path, and the client and
+	// server extended key usages. Without a uris annotation the signer adds the
+	// ID from [ServiceAccountSPIFFEID]. A requested URI must be one of the
+	// SPIFFE IDs of the verified identity set, and an eku value must hold both
+	// usages. It changes no DNS name, common name or key usage. It cannot be
+	// combined with AllowUnverifiedIdentities. Off by default. See ADR-0010.
+	X509SVIDProfile bool
 }
 
 // NewConfig builds the certificate configuration for the given
@@ -163,7 +171,7 @@ func NewConfig(
 		RefreshBefore:      DefaultRefreshBefore,
 		MaxExpiration:      maxExpiration,
 		KeyUsage:           keyUsageFor(csr.PublicKeyAlgorithm),
-		ExtKeyUsage:        []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		ExtKeyUsage:        defaultExtKeyUsage(opts),
 		PublicKey:          csr.PublicKey,
 		PublicKeyAlgorithm: csr.PublicKeyAlgorithm,
 	}
@@ -201,14 +209,8 @@ func NewConfig(
 		return nil, err
 	}
 	config.Sources = resolver.sources
-	// With RequireNamespacedIdentities, a certificate must carry at least one
-	// SAN. A certificate with only a common name invites a common-name host
-	// name check, and the flag exists to stop names that are not bound to a
-	// namespace from reaching such a check (ADR-0008).
-	if opts.RequireNamespacedIdentities && !opts.AllowUnverifiedIdentities &&
-		len(config.DNSNames) == 0 && len(config.URIs) == 0 && len(config.IPAddresses) == 0 {
-		return nil, errors.New("--require-namespaced-identities requires at least one DNS or URI SAN, and the request has none; " +
-			resolver.noSANHint())
+	if err := resolver.finalChecks(config); err != nil {
+		return nil, err
 	}
 	if err := config.Validate(); err != nil {
 		// A denial is all the requester sees, so it carries any notice that
@@ -223,4 +225,37 @@ func NewConfig(
 	}
 
 	return config, nil
+}
+
+// defaultExtKeyUsage returns the extended key usages of a certificate without
+// an eku annotation: server authentication, or client and server
+// authentication with the X.509-SVID profile.
+func defaultExtKeyUsage(opts Options) []x509.ExtKeyUsage {
+	if opts.X509SVIDProfile {
+		return x509SVIDExtKeyUsage()
+	}
+	return []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+}
+
+// finalChecks holds the resolved configuration to the X.509-SVID profile and
+// then to the SAN rule of RequireNamespacedIdentities. The profile check comes
+// first, so a configuration that breaks both gets the profile denial
+// (ADR-0010).
+func (r *annotationResolver) finalChecks(config *Config) error {
+	opts := r.opts
+	if opts.X509SVIDProfile {
+		if err := checkX509SVIDLeaf(config); err != nil {
+			return err
+		}
+	}
+	// With RequireNamespacedIdentities, a certificate must carry at least one
+	// SAN. A certificate with only a common name invites a common-name host
+	// name check, and the flag exists to stop names that are not bound to a
+	// namespace from reaching such a check (ADR-0008).
+	if opts.RequireNamespacedIdentities && !opts.AllowUnverifiedIdentities &&
+		len(config.DNSNames) == 0 && len(config.URIs) == 0 && len(config.IPAddresses) == 0 {
+		return errors.New("--require-namespaced-identities requires at least one DNS or URI SAN, and the request has none; " +
+			r.noSANHint())
+	}
+	return nil
 }

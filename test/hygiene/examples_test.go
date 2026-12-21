@@ -26,6 +26,7 @@ func TestValidatingAdmissionPolicyExamplesParse(t *testing.T) {
 	for _, name := range []string{
 		"validating-admission-policy.yaml",
 		"validating-admission-policy-eku.yaml",
+		"validating-admission-policy-x509-svid.yaml",
 	} {
 		t.Run(name, func(t *testing.T) {
 			checkVAPExample(t, filepath.Join("..", "..", "examples", name))

@@ -16,6 +16,25 @@
 # The policy denies a Pod if its podCertificate projection requests an `eku`
 # value that the namespace profile does not allow.
 #
+# WARNING for a signer with --x509-svid-profile (Helm:
+# signer.x509_svid_profile: true): that signer gives client AND server usage
+# to a projection without an `eku` key. With profileSigner false, this policy
+# allows such a projection in every namespace, also in a server-only one. Set
+# the variable profileSigner below to true for such a signer: then a projection
+# without an `eku` key needs the namespace profile "both". To limit the
+# namespaces and service accounts that may use the signer at all, also apply
+# validating-admission-policy-x509-svid.yaml.
+#
+# LIMIT, with or without the profile: this policy reads only the
+# userAnnotations of each podCertificate projection. With the deprecated
+# pod-annotation fallback on (signer.allow_pod_annotations: true, the chart
+# default until 4.0.0), the signer reads a key that the projection does not
+# set from the pod metadata annotations. A pod with the metadata annotation
+# example.org/signer-eku: client,server then gets client usage, and this policy
+# does not see it. When you enforce an EKU restriction, set
+# signer.allow_pod_annotations: false, or extend the check to
+# object.metadata.annotations.
+#
 # Change `signerName`, the label key and the match rules of the binding for
 # your environment. Before you enforce it, test it on your target cluster with
 # `kubectl apply --dry-run=server`. The chart does not apply this policy. Apply
@@ -37,6 +56,10 @@ spec:
       expression: "'example.org/signer'"
     - name: ekuKey
       expression: "variables.signerName + '-eku'"
+    # true when the signer runs with --x509-svid-profile. Then a projection
+    # without an `eku` key gets client and server usage.
+    - name: profileSigner
+      expression: "false"
     # The EKU tokens this namespace may request, from its eku-profile label.
     - name: profile
       expression: >-
@@ -49,9 +72,10 @@ spec:
           : (variables.profile == 'client' ? ['client'] : ['server'])
   validations:
     # Each podCertificate projection for this signer that sets an `eku` value
-    # must request only tokens that the namespace allows. The policy does not
-    # change pods with no volumes, no podCertificate projection or no eku
-    # annotation.
+    # must request only tokens that the namespace allows. With profileSigner
+    # false, the policy does not change pods with no volumes, no
+    # podCertificate projection or no eku annotation. With profileSigner true,
+    # a projection without an eku annotation needs the profile "both".
     - expression: >-
         !has(object.spec.volumes) ||
         object.spec.volumes.all(v,
@@ -59,10 +83,10 @@ spec:
           v.projected.sources.all(s,
             !has(s.podCertificate) ||
             s.podCertificate.signerName != variables.signerName ||
-            !has(s.podCertificate.userAnnotations) ||
-            !(variables.ekuKey in s.podCertificate.userAnnotations) ||
-            s.podCertificate.userAnnotations[variables.ekuKey].split(',').all(token,
-              token.trim() in variables.allowedEku)
+            (has(s.podCertificate.userAnnotations) && variables.ekuKey in s.podCertificate.userAnnotations
+              ? s.podCertificate.userAnnotations[variables.ekuKey].split(',').all(token,
+                  token.trim() in variables.allowedEku)
+              : !variables.profileSigner || variables.profile == 'both')
           )
         )
       messageExpression: >-

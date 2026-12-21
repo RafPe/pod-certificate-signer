@@ -717,3 +717,109 @@ func TestChartTrustDomainConflictsWithUnverified(t *testing.T) {
 		t.Errorf("rendered Deployment does not carry --trust-domain:\n%s", out)
 	}
 }
+
+const profileKey = "signer.x509_svid_profile"
+
+func checkProfileFlag(t *testing.T, out string, want bool) {
+	t.Helper()
+	has := strings.Contains(out, "- --x509-svid-profile=true\n")
+	if has != want {
+		t.Errorf("rendered --x509-svid-profile=true = %v, want %v:\n%s", has, want, out)
+	}
+	if n := strings.Count(out, "--x509-svid-profile"); n > 1 || (n == 1 && !has) {
+		t.Errorf("rendered Deployment carries an unexpected --x509-svid-profile argument:\n%s", out)
+	}
+}
+
+// Without signer.x509_svid_profile the chart renders no --x509-svid-profile
+// argument, so a default install renders the same Deployment arguments as
+// before. values.yaml keeps the key as a comment only.
+func TestChartDefaultsDoNotSetX509SVIDProfile(t *testing.T) {
+	checkProfileFlag(t, renderChart(t), false)
+	values, err := os.ReadFile(filepath.Join(chartDir(t), "values.yaml"))
+	if err != nil {
+		t.Fatalf("read values.yaml: %v", err)
+	}
+	for line := range strings.SplitSeq(string(values), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "x509_svid_profile:") {
+			t.Fatalf("values.yaml sets x509_svid_profile (%q); keep it as a comment only", line)
+		}
+	}
+}
+
+// The chart renders --x509-svid-profile=true only when the value is true, as
+// Go strconv.ParseBool reads it, alone and with the other identity values.
+func TestDeploymentRendersX509SVIDProfile(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		values []string
+		want   bool
+	}{
+		{"bool false", []string{profileKey + "=false"}, false},
+		{"bool true", []string{profileKey + "=true"}, true},
+		{"string false", []string{"string:" + profileKey + "=false"}, false},
+		{"string True", []string{"string:" + profileKey + "=True"}, true},
+		{"with strict mode", []string{profileKey + "=true", strictKey + "=true"}, true},
+		{"with trust domain", []string{profileKey + "=true", "string:" + trustDomainKey + "=corp.example"}, true},
+		{"with allow_unverified string false", []string{profileKey + "=true", "string:" + allowKey + "=false"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkProfileFlag(t, renderChart(t, tc.values...), tc.want)
+		})
+	}
+}
+
+// The chart accepts exactly the strings that the Go flag accepts for
+// --x509-svid-profile, with the rules of allow_unverified_identities: no trim,
+// so a string with whitespace on either side fails the render as it fails the
+// Go flag. A true value renders the argument, a false value renders none.
+func TestChartParsesX509SVIDProfile(t *testing.T) {
+	values := []string{
+		"1", "t", "T", "TRUE", "true", "True", "0", "f", "F", "FALSE", "false", "False",
+		" true", "true ", "\ttrue", "true\t", "\u00a0true", "true\u00a0", " false", "false\t",
+		"flase", "yes", "on", "TrUe", "1.0", "",
+	}
+	for _, value := range values {
+		t.Run(strconv.Quote(value), func(t *testing.T) {
+			want, parseErr := strconv.ParseBool(value)
+			out, err := renderChartResult(t, "string:"+profileKey+"="+value)
+			if parseErr != nil {
+				if err == nil || !strings.Contains(out, profileKey+" must be true or false") {
+					t.Errorf("helm template error = %v, want a refusal that names %s:\n%s", err, profileKey, out)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("helm template failed: %v\n%s", err, out)
+			}
+			checkProfileFlag(t, out, want)
+		})
+	}
+}
+
+// A present value that is not a Go boolean spelling fails the render and
+// names the key, null included.
+func TestChartRejectsInvalidX509SVIDProfile(t *testing.T) {
+	for _, value := range []string{"string:" + profileKey + "=yes", "string:" + profileKey + "=", profileKey + "=null"} {
+		out, err := renderChartResult(t, value)
+		if err == nil {
+			t.Fatalf("helm template succeeded for %s, want a failure:\n%s", value, out)
+		}
+		if !strings.Contains(out, profileKey+" must be true or false") {
+			t.Errorf("helm template output = %q, want a message that names %s", out, profileKey)
+		}
+	}
+}
+
+// The chart refuses signer.x509_svid_profile true with
+// allow_unverified_identities true, as the controller refuses both flags.
+func TestChartX509SVIDProfileConflictsWithUnverified(t *testing.T) {
+	for _, allow := range []string{allowKey + "=true", "string:" + allowKey + "=True"} {
+		out, err := renderChartResult(t, profileKey+"=true", allow)
+		if err == nil || !strings.Contains(out, "cannot both be true") || !strings.Contains(out, profileKey) {
+			t.Errorf("helm template (%s) error = %v, want the conflict failure:\n%s", allow, err, out)
+		}
+	}
+	out := renderChart(t, "string:"+profileKey+"=false", allowKey+"=true")
+	checkProfileFlag(t, out, false)
+}

@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -58,9 +59,73 @@ func TestNamespacedWorkloadPodExampleIssues(t *testing.T) {
 	}
 }
 
+// exampleX509SVIDWorkloadPod is the example for a signer that runs with
+// --x509-svid-profile (ADR-0010). It has no identity annotation.
+const exampleX509SVIDWorkloadPod = "workload-pod-x509-svid.yaml"
+
+// TestX509SVIDWorkloadPodExampleIssues checks that the example sets no
+// identity annotation and issues with the profile, with strict mode on and
+// off, with one URI SAN: the service-account SPIFFE ID.
+func TestX509SVIDWorkloadPodExampleIssues(t *testing.T) {
+	path := filepath.Join("..", "..", "examples", exampleX509SVIDWorkloadPod)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) = %v", path, err)
+	}
+	for _, doc := range decodeDocuments(t, path, data) {
+		if doc.GetKind() != "Pod" {
+			continue
+		}
+		for _, request := range podCertificateRequests(t, path, doc) {
+			if len(request.userAnnotations) != 0 {
+				t.Errorf("%s sets userAnnotations %v, want none", path, request.userAnnotations)
+			}
+			// The example names Envoy as a peer. Envoy 1.40.2 with its default
+			// TLS parameters does not offer ed25519 signatures, so a peer with
+			// an ED25519 key fails the handshake.
+			if request.keyType != "ECDSAP256" {
+				t.Errorf("%s: keyType = %q, want %q so that an Envoy peer with default TLS parameters accepts the certificate",
+					path, request.keyType, "ECDSAP256")
+			}
+			// The pod metadata is the deprecated fallback source. A signer
+			// key there, even one equal to the default, would stand in for
+			// the default that the example shows.
+			for key := range doc.GetAnnotations() {
+				if strings.HasPrefix(key, request.signerName+"-") {
+					t.Errorf("%s sets the pod annotation %q, want no key of signer %s in the pod metadata", path, key, request.signerName)
+				}
+			}
+		}
+	}
+	for _, strict := range []bool{false, true} {
+		configs := checkExampleIssues(t, exampleX509SVIDWorkloadPod, podcertificate.Options{
+			EnableInterpolation:         true,
+			RequireNamespacedIdentities: strict,
+			X509SVIDProfile:             true,
+			AllowPodAnnotations:         true,
+		})
+		for i, config := range configs {
+			if len(config.URIs) != 1 || config.URIs[0].String() != "spiffe://cluster.local/ns/default/sa/default" {
+				t.Errorf("strict=%v projection %d: URIs = %v, want the service-account SPIFFE ID", strict, i, config.URIs)
+			}
+			if !slices.Equal(config.ExtKeyUsage, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}) {
+				t.Errorf("strict=%v projection %d: ExtKeyUsage = %v, want client and server", strict, i, config.ExtKeyUsage)
+			}
+			// The signer, not an annotation in either source, sets both fields.
+			if config.Sources.URIs != podcertificate.SourceDefault || config.Sources.ExtKeyUsage != podcertificate.SourceDefault {
+				t.Errorf("strict=%v projection %d: sources of URIs and ExtKeyUsage = %q and %q, want %q for both",
+					strict, i, config.Sources.URIs, config.Sources.ExtKeyUsage, podcertificate.SourceDefault)
+			}
+		}
+	}
+}
+
 // checkExampleIssues builds the certificate configuration of each podCertificate
 // source of the example file with opts, and fails when the signer would deny it.
-func checkExampleIssues(t *testing.T, file string, opts podcertificate.Options) {
+// The pod gets the metadata annotations of the manifest, so that with
+// opts.AllowPodAnnotations the deprecated pod-annotation path is checked too.
+// It returns the configuration of each source, in order.
+func checkExampleIssues(t *testing.T, file string, opts podcertificate.Options) []*podcertificate.Config {
 	t.Helper()
 	path := filepath.Join("..", "..", "examples", file)
 	data, err := os.ReadFile(path)
@@ -97,6 +162,7 @@ func checkExampleIssues(t *testing.T, file string, opts podcertificate.Options) 
 			"out from under this test", path)
 	}
 
+	var configs []*podcertificate.Config
 	for _, request := range requests {
 		t.Run(request.signerName, func(t *testing.T) {
 			pcr := &certificatesv1.PodCertificateRequest{
@@ -111,7 +177,7 @@ func checkExampleIssues(t *testing.T, file string, opts podcertificate.Options) 
 				},
 			}
 			workload := &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: pod.GetName(), Namespace: pod.GetNamespace()},
+				ObjectMeta: metav1.ObjectMeta{Name: pod.GetName(), Namespace: pod.GetNamespace(), Annotations: pod.GetAnnotations()},
 			}
 
 			// AllowUnverifiedIdentities is deliberately left false: that is the
@@ -133,14 +199,20 @@ func checkExampleIssues(t *testing.T, file string, opts podcertificate.Options) 
 			if err := config.Validate(); err != nil {
 				t.Fatalf("%s resolves to an invalid certificate configuration: %v", path, err)
 			}
+			configs = append(configs, config)
 		})
 	}
+	if len(configs) != len(requests) {
+		t.FailNow()
+	}
+	return configs
 }
 
 // certificateRequest is one podCertificate projected volume source of the
 // example: the signer it names and the annotations it asks that signer for.
 type certificateRequest struct {
 	signerName      string
+	keyType         string
 	userAnnotations map[string]string
 }
 
@@ -183,12 +255,17 @@ func podCertificateRequests(t *testing.T, path string, pod *unstructured.Unstruc
 			if err != nil {
 				t.Fatalf("%s: podCertificate.signerName not readable: %v", path, err)
 			}
+			keyType, _, err := unstructured.NestedString(certificate, "keyType")
+			if err != nil {
+				t.Fatalf("%s: podCertificate.keyType not readable: %v", path, err)
+			}
 			userAnnotations, _, err := unstructured.NestedStringMap(certificate, "userAnnotations")
 			if err != nil {
 				t.Fatalf("%s: podCertificate.userAnnotations not readable: %v", path, err)
 			}
 			requests = append(requests, certificateRequest{
 				signerName:      signerName,
+				keyType:         keyType,
 				userAnnotations: userAnnotations,
 			})
 		}
