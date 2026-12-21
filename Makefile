@@ -43,6 +43,9 @@ ENVTEST_K8S_VERSION ?= 1.37.0
 # Kind cluster names.
 KIND_CLUSTER_DEV ?= pcs-dev
 KIND_CLUSTER_E2E ?= pcs-e2e
+# Image tag of the manager that the e2e suite builds and loads into Kind. Set a
+# tag of your own when two e2e runs share one Docker host.
+E2E_IMAGE ?= example.com/pcs:v0.0.1
 
 ##@ General
 
@@ -147,6 +150,8 @@ test-e2e: fmt vet ## Run the e2e tests. Expected an isolated environment using K
 	trap 'code=$$?; $(GO_TOOL) kind delete cluster --name $(KIND_CLUSTER_E2E); exit $$code' EXIT; \
 	env \
 		IMAGE=$(IMAGE) \
+		E2E_IMAGE=$(E2E_IMAGE) \
+		E2E_WORKLOAD_IMAGE=$(E2E_WORKLOAD_IMAGE) \
 		KIND=$(shell $(GOCMD) tool -modfile $(TOOLS_MOD_FILE) -n kind) \
 		KIND_CLUSTER=$(KIND_CLUSTER_E2E) \
 		CERT_MANAGER_INSTALL_SKIP=true \

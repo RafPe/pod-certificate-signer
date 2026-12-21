@@ -41,8 +41,9 @@ var (
 	isCertManagerAlreadyInstalled = false
 
 	// projectImage is the name of the image which will be build and loaded
-	// with the code source changes to be tested.
-	projectImage = "example.com/pcs:v0.0.1"
+	// with the code source changes to be tested. E2E_IMAGE overrides it, so
+	// that two runs on one Docker host do not build and load the same tag.
+	projectImage = envOrDefault("E2E_IMAGE", "example.com/pcs:v0.0.1")
 
 	// workloadProbeImage is the in-cluster credential probe the
 	// credential-conformance specs run as their workload (test/credprobe).
@@ -50,9 +51,19 @@ var (
 	// It is built from this repository and loaded into Kind for the same reason
 	// the manager image is: a third-party workload image would have to exist,
 	// and be reachable, on whatever runner executes `make test-e2e`. The value
-	// must match the Makefile's E2E_WORKLOAD_IMAGE default.
-	workloadProbeImage = "example.com/pcs-credprobe:v0.0.1"
+	// must match the Makefile's E2E_WORKLOAD_IMAGE default. The Makefile
+	// passes E2E_WORKLOAD_IMAGE to the suite, so an override reaches both.
+	workloadProbeImage = envOrDefault("E2E_WORKLOAD_IMAGE", "example.com/pcs-credprobe:v0.0.1")
 )
+
+// envOrDefault returns the environment variable key, or def when it is unset
+// or empty.
+func envOrDefault(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
 
 // TestE2E runs the end-to-end (e2e) test suite for the project. These tests execute in an isolated,
 // temporary environment to validate project changes with the purpose of being used in CI jobs.
