@@ -14,6 +14,12 @@
 # A signer without the profile issues this manifest too, but without a URI SAN
 # and with the server usage only.
 #
+# The key type is ECDSAP256 because Envoy 1.40.2 with its default TLS
+# parameters does not offer ed25519 signatures. A workload with an ED25519 key
+# fails the handshake with such an Envoy peer, as client and as server. Use
+# ED25519 only when each Envoy peer lists ed25519 in
+# tls_params.signature_algorithms.
+#
 # The volume also mounts the ClusterTrustBundle of the signer. Thus the pod
 # gets these files:
 #   /var/run/x509/credentialbundle.pem - private key + issued certificate chain
@@ -46,7 +52,7 @@ spec:
     projected:
       sources:
       - podCertificate:
-          keyType: ED25519
+          keyType: ECDSAP256
           signerName: example.org/signer
           credentialBundlePath: credentialbundle.pem
       - clusterTrustBundle:

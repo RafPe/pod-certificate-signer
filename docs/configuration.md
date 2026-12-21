@@ -545,6 +545,14 @@ constraints). A peer can rely on the shape for each leaf of a CA only when
 every signer that uses that CA runs with the flag, for example a separate
 signer release with its own CA.
 
+**Key type for Envoy peers.** Envoy 1.40.2 with its default TLS parameters does
+not offer ed25519 signatures. A workload with `keyType: ED25519` fails the
+handshake with such an Envoy peer, in both directions. The Go peer reports
+`tls: peer doesn't support any of the certificate's signature algorithms`. Use
+`ECDSAP256` (or an RSA type) for a workload with an Envoy peer, or list
+`ed25519` in `tls_params.signature_algorithms` of each Envoy TLS context.
+go-spiffe 2.11.0 peers accept ED25519 leaves.
+
 **Rollout.** The admission policies check Pod CREATE only. A pod that already
 runs keeps its projection, and its next request after the flag is on gets the
 profile defaults: a pod without an `eku` key gets client usage at its next

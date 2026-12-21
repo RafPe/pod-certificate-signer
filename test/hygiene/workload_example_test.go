@@ -80,6 +80,13 @@ func TestX509SVIDWorkloadPodExampleIssues(t *testing.T) {
 			if len(request.userAnnotations) != 0 {
 				t.Errorf("%s sets userAnnotations %v, want none", path, request.userAnnotations)
 			}
+			// The example names Envoy as a peer. Envoy 1.40.2 with its default
+			// TLS parameters does not offer ed25519 signatures, so a peer with
+			// an ED25519 key fails the handshake.
+			if request.keyType != "ECDSAP256" {
+				t.Errorf("%s: keyType = %q, want %q so that an Envoy peer with default TLS parameters accepts the certificate",
+					path, request.keyType, "ECDSAP256")
+			}
 			// The pod metadata is the deprecated fallback source. A signer
 			// key there, even one equal to the default, would stand in for
 			// the default that the example shows.
@@ -205,6 +212,7 @@ func checkExampleIssues(t *testing.T, file string, opts podcertificate.Options) 
 // example: the signer it names and the annotations it asks that signer for.
 type certificateRequest struct {
 	signerName      string
+	keyType         string
 	userAnnotations map[string]string
 }
 
@@ -247,12 +255,17 @@ func podCertificateRequests(t *testing.T, path string, pod *unstructured.Unstruc
 			if err != nil {
 				t.Fatalf("%s: podCertificate.signerName not readable: %v", path, err)
 			}
+			keyType, _, err := unstructured.NestedString(certificate, "keyType")
+			if err != nil {
+				t.Fatalf("%s: podCertificate.keyType not readable: %v", path, err)
+			}
 			userAnnotations, _, err := unstructured.NestedStringMap(certificate, "userAnnotations")
 			if err != nil {
 				t.Fatalf("%s: podCertificate.userAnnotations not readable: %v", path, err)
 			}
 			requests = append(requests, certificateRequest{
 				signerName:      signerName,
+				keyType:         keyType,
 				userAnnotations: userAnnotations,
 			})
 		}
