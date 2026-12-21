@@ -1,10 +1,12 @@
 ---
-status: proposed
-date: 2026-12-20
+status: accepted
+date: 2026-12-21
 decision-makers: RafPe
 ---
 
 # Issue X.509-SVID leaves with the opt-in flag `--x509-svid-profile`
+
+Status note: the maintainer accepted the decision on 2026-12-21.
 
 "X.509-SVID profile" in
 [docs/configuration.md](../configuration.md#x509-svid-profile) is the reference
