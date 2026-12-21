@@ -32,6 +32,7 @@ import (
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -56,6 +57,11 @@ import (
 const (
 	// testSignerName is the signer this suite's reconciler is responsible for.
 	testSignerName = "example.com/envtest-signer"
+
+	// testTrustDomainSignerName is the signer of a second reconciler that runs
+	// with testTrustDomain as its SPIFFE trust domain (ADR-0009).
+	testTrustDomainSignerName = "example.com/envtest-trust-domain-signer"
+	testTrustDomain           = "corp.example"
 
 	// testNamespace is where the suite creates its pods and requests.
 	testNamespace = "default"
@@ -112,7 +118,10 @@ var _ = BeforeSuite(func() {
 	Expect(k8sClient).NotTo(BeNil())
 
 	By("starting the PodCertificateRequest controller")
-	startTestManager()
+	startTestManager(testSignerName, podcertificate.Options{ClusterFQDN: "cluster.local"})
+	By("starting a second controller with a SPIFFE trust domain")
+	startTestManager(testTrustDomainSignerName, podcertificate.Options{
+		ClusterFQDN: "cluster.local", TrustDomain: testTrustDomain, EnableInterpolation: true})
 })
 
 var _ = AfterSuite(func() {
@@ -125,8 +134,9 @@ var _ = AfterSuite(func() {
 // startTestManager wires the real reconciler - a real CA, a real signer, and
 // the manager's own client, API reader and event recorder - into a manager
 // running against the envtest apiserver, mirroring how cmd/podcertificate-signer
-// assembles it in production.
-func startTestManager() {
+// assembles it in production. Each manager signs only the requests for
+// signerName, with certOpts.
+func startTestManager(signerName string, certOpts podcertificate.Options) {
 	GinkgoHelper()
 
 	// The CA must outlive the certificates it issues: authority.Sign refuses
@@ -149,6 +159,7 @@ func startTestManager() {
 	certificateAuthority, err := authority.New(certPath, keyPath)
 	Expect(err).NotTo(HaveOccurred())
 
+	skipNameValidation := true
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:                 scheme.Scheme,
 		Metrics:                server.Options{BindAddress: "0"},
@@ -158,11 +169,15 @@ func startTestManager() {
 		Client: client.Options{
 			Cache: &client.CacheOptions{DisableFor: []client.Object{&corev1.Pod{}}},
 		},
+		// The suite runs two managers in one process, each with one
+		// controller for PodCertificateRequests; controller-runtime otherwise
+		// refuses the second controller name.
+		Controller: config.Controller{SkipNameValidation: &skipNameValidation},
 	})
 	Expect(err).NotTo(HaveOccurred())
 
-	reconciler, err := NewPodCertificateRequestReconciler(mgr, "envtest", testSignerName, certificateAuthority,
-		podcertificate.Options{ClusterFQDN: "cluster.local"}, nil, nil)
+	reconciler, err := NewPodCertificateRequestReconciler(mgr, "envtest", signerName, certificateAuthority,
+		certOpts, nil, nil)
 	Expect(err).NotTo(HaveOccurred())
 	Expect(reconciler.SetupWithManager(mgr)).To(Succeed())
 

@@ -95,6 +95,7 @@ The signing CA is in `signer.ca`, with an explicit `source`:
 | `log.level` / `log.encoder` / `log.time_encoding` | zap logging configuration. | `info` / `console` / `rfc3339` |
 | **`signer.name`** | **Required.** The signer name that this controller claims (`spec.signerName`). With an empty value, the controller stops at startup. | `""` |
 | **`signer.cluster_fqdn`** | Cluster FQDN for the default certificate DNS names (`<pod>.<ns>.pod.<fqdn>` / `<pod>.<ns>.svc.<fqdn>`). The chart renders it as `--cluster-fqdn`. | `cluster.local` |
+| `signer.trust_domain` | SPIFFE trust domain of the two SPIFFE IDs in the verified identity set (`spiffe://<trust_domain>/ns/<ns>/sa/<sa>` and `.../pod/<pod>`). Without the key, the trust domain is `signer.cluster_fqdn`. It changes no full DNS name, no name without a suffix (default common name, short forms) and not `${cluster.fqdn}`. When the value differs from `signer.cluster_fqdn`, a workload that requests the old ID is denied at its next renewal; see [SPIFFE trust domain](../../docs/configuration.md#spiffe-trust-domain). Rendered as `--trust-domain` only when the key is present. Not set in `values.yaml`: a present value must be a string of 1 to 255 bytes of labels of lowercase ASCII letters, digits, `-` or `_`, separated by single dots, with no leading or trailing dot; any other value, an empty string or null included, fails the render. The chart does not render with `signer.allow_unverified_identities: true`. Needs an image released after 3.2.1. | not set (cluster FQDN) |
 | `signer.ca.source` | CA source: `secretRef` (recommended) or `file`. See [Providing the CA](#providing-the-ca). | `secretRef` |
 | `signer.ca.secretRef.name` | Existing Secret with the CA certificate and key. **Required** when `source=secretRef`. | `""` |
 | `signer.ca.secretRef.certKey` / `.keyKey` / `.mountPath` | The Secret keys that the chart projects, and their mount path. | `tls.crt` / `tls.key` / `/app/signer/ca` |
@@ -139,7 +140,8 @@ The signing CA is in `signer.ca`, with an explicit `source`:
 
 By default (`signer.allow_unverified_identities: false`), the signer compares
 requested identities with a verified identity set that it builds from the
-apiserver-verified request fields and `cluster_fqdn`.
+apiserver-verified request fields, `cluster_fqdn` and, when present,
+`trust_domain` (the authority of the SPIFFE IDs).
 [Identity constraints](../../docs/configuration.md#what-the-signer-compares) states what it compares for each field, input path and value of
 `signer.require_namespaced_identities`, the exceptions, the limits, and the
 containment steps for certificates that are already signed.
@@ -147,8 +149,10 @@ containment steps for certificates that are already signed.
 `signer.allow_unverified_identities: true` turns off the set. Use it together
 with an authorization policy for the input paths that are on. The chart DNS SAN
 policy (`admissionPolicies.dnsSANValidation`) checks syntax and is not such a
-policy. The chart renders the value as `--allow-unverified-identities=<value>`
-on the controller.
+policy. The chart accepts only the spellings of the Go flag (`1`, `t`, `T`,
+`TRUE`, `true`, `True`, `0`, `f`, `F`, `FALSE`, `false`, `False`) and renders
+the parsed value as `--allow-unverified-identities=true` or `=false`. Any other
+value, a value with whitespace on either side included, fails the render.
 
 > [!WARNING]
 > **Breaking change (2.0.0).** By default, the signer compares literal identity

@@ -8,6 +8,8 @@ import (
 
 	certificatesv1 "k8s.io/api/certificates/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
+
+	"github.com/rafpe/kubernetes-podcertificate-signer/internal/outcome"
 )
 
 // interpolationPattern matches a ${...} placeholder.
@@ -50,13 +52,17 @@ func interpolate(value string, vars map[string]string, enabled bool) (string, er
 		return match
 	})
 	if len(unknown) > 0 {
-		return "", fmt.Errorf("unknown interpolation variable(s) %q", unknown)
+		quoted := make([]string, 0, len(unknown))
+		for _, name := range unknown {
+			quoted = append(quoted, outcome.QuoteValue(name))
+		}
+		return "", fmt.Errorf("unknown interpolation variable(s) [%s]", strings.Join(quoted, " "))
 	}
 	// Anything left over is an unterminated placeholder such as "${pod.name":
 	// none of the variable values can contain "${" (they are Kubernetes
 	// object names and UIDs).
 	if strings.Contains(result, "${") {
-		return "", fmt.Errorf("unterminated ${...} placeholder in %q", value)
+		return "", fmt.Errorf("unterminated ${...} placeholder in %s", outcome.QuoteValue(value))
 	}
 
 	return result, nil
@@ -98,7 +104,9 @@ func defaultPodDNSNames(podName, namespace, clusterFQDN string) (names []string,
 
 // verifiedIdentities returns the set of identity strings (common names, DNS
 // names and URIs) that a request's values are compared with, derived from its
-// apiserver-verified fields and the cluster FQDN. docs/configuration.md
+// apiserver-verified fields, the cluster FQDN and the trust domain. The DNS
+// names use clusterFQDN. The two SPIFFE IDs use trustDomain and come from
+// spiffeIDCandidates (ADR-0009). docs/configuration.md
 // "Identity constraints" states the comparison, including the default common
 // name exception.
 //
@@ -107,7 +115,7 @@ func defaultPodDNSNames(podName, namespace, clusterFQDN string) (names []string,
 // the requester's namespace in a fixed position (ADR-0008). Without it, the set
 // also holds the short forms, which the signer issues to pods in many
 // namespaces. The set says what the signer issues, not who owns a name.
-func verifiedIdentities(pcr *certificatesv1.PodCertificateRequest, clusterFQDN string, namespaced bool) map[string]struct{} {
+func verifiedIdentities(pcr *certificatesv1.PodCertificateRequest, clusterFQDN, trustDomain string, namespaced bool) map[string]struct{} {
 	ns := pcr.Namespace
 	pod := pcr.Spec.PodName
 	sa := pcr.Spec.ServiceAccountName
@@ -121,20 +129,18 @@ func verifiedIdentities(pcr *certificatesv1.PodCertificateRequest, clusterFQDN s
 		}
 	}
 
-	// The pod's own identities: the canonical Kubernetes DNS forms under the
-	// cluster FQDN (these are exactly what the signer emits by default) and its
-	// SPIFFE ID.
+	// The pod's own canonical Kubernetes DNS forms under the cluster FQDN:
+	// exactly what the signer emits by default.
 	if pod != "" {
 		add(
 			pod+"."+ns+".pod."+clusterFQDN,
 			pod+"."+ns+".svc."+clusterFQDN,
-			"spiffe://"+clusterFQDN+"/ns/"+ns+"/pod/"+pod,
 		)
 	}
-	// The SPIFFE ID of the workload's service account - the pod runs as this
-	// service account, so it may identify by it.
-	if sa != "" {
-		add("spiffe://" + clusterFQDN + "/ns/" + ns + "/sa/" + sa)
+	// The SPIFFE IDs of the pod and of its service account. The pod runs as
+	// that service account, so it may identify by it.
+	for _, id := range spiffeIDCandidates(pcr, trustDomain) {
+		add(id.String())
 	}
 	if namespaced {
 		return allowed
@@ -179,7 +185,7 @@ func verifiedIdentities(pcr *certificatesv1.PodCertificateRequest, clusterFQDN s
 // not in the default set), so that RequireNamespacedIdentities gives each of
 // them the same denial reason, and so that the deprecation notice also sees an
 // explicit cn equal to a dotted default common name.
-func shortIdentities(pcr *certificatesv1.PodCertificateRequest, clusterFQDN string) map[string]struct{} {
+func shortIdentities(pcr *certificatesv1.PodCertificateRequest, clusterFQDN, trustDomain string) map[string]struct{} {
 	ns := pcr.Namespace
 	pod := pcr.Spec.PodName
 	sa := pcr.Spec.ServiceAccountName
@@ -193,7 +199,7 @@ func shortIdentities(pcr *certificatesv1.PodCertificateRequest, clusterFQDN stri
 	if sa != "" {
 		short[sa+"."+ns] = struct{}{}
 	}
-	for v := range verifiedIdentities(pcr, clusterFQDN, true) {
+	for v := range verifiedIdentities(pcr, clusterFQDN, trustDomain, true) {
 		delete(short, v)
 	}
 	return short
@@ -215,7 +221,7 @@ func validateVerifiedIdentities(kind string, values []string, allowed map[string
 	}
 	for _, value := range values {
 		if _, ok := allowed[value]; !ok {
-			return fmt.Errorf("%s %q is not derived from a verified pod identity; build it from ${...} interpolation of verified fields, or start the controller with --allow-unverified-identities", kind, value)
+			return fmt.Errorf("%s is not derived from a verified pod identity: %s; build it from ${...} interpolation of verified fields, or start the controller with --allow-unverified-identities", kind, outcome.QuoteValue(value))
 		}
 	}
 	return nil
@@ -229,11 +235,11 @@ func validateVerifiedIdentities(kind string, values []string, allowed map[string
 func validateDNSNames(names []string) error {
 	for _, name := range names {
 		if problems := validation.IsDNS1123Subdomain(name); len(problems) > 0 {
-			return fmt.Errorf("DNS name %q is invalid: %s", name, strings.Join(problems, "; "))
+			return fmt.Errorf("invalid DNS name (%s): %s", strings.Join(problems, "; "), outcome.QuoteValue(name))
 		}
 		for _, label := range strings.Split(name, ".") {
 			if problems := validation.IsDNS1123Label(label); len(problems) > 0 {
-				return fmt.Errorf("DNS name %q is invalid: label %q: %s", name, label, strings.Join(problems, "; "))
+				return fmt.Errorf("invalid DNS name (label %s: %s): %s", outcome.QuoteValue(label), strings.Join(problems, "; "), outcome.QuoteValue(name))
 			}
 		}
 	}
@@ -244,6 +250,9 @@ func validateDNSNames(names []string) error {
 // suffix of every generated and interpolated identity, so it must be a valid
 // DNS name. NewConfig relies on options that have passed it.
 //
+// A set TrustDomain must follow the SPIFFE trust domain grammar, and it
+// cannot be combined with AllowUnverifiedIdentities (ADR-0009).
+//
 // With RequireNamespacedIdentities, Validate also refuses AllowUnverifiedIdentities,
 // and a cluster FQDN that ends in a "pod" or "svc" label (see
 // ClusterFQDNOverlapsShortForms).
@@ -251,6 +260,15 @@ func (o Options) Validate() error {
 	if o.ClusterFQDN != "" { // empty: DefaultClusterFQDN applies
 		if err := validateDNSNames([]string{o.ClusterFQDN}); err != nil {
 			return fmt.Errorf("cluster FQDN %q: %w", o.ClusterFQDN, err)
+		}
+	}
+	if o.TrustDomain != "" { // empty: the trust domain is the cluster FQDN
+		if err := validateTrustDomain(o.TrustDomain); err != nil {
+			return fmt.Errorf("trust domain %q: %w", o.TrustDomain, err)
+		}
+		if o.AllowUnverifiedIdentities {
+			return errors.New("--trust-domain and --allow-unverified-identities cannot both be set: " +
+				"--allow-unverified-identities turns off the verified identity set whose SPIFFE IDs --trust-domain sets")
 		}
 	}
 	if o.RequireNamespacedIdentities && o.AllowUnverifiedIdentities {
@@ -286,4 +304,17 @@ func (o Options) ClusterFQDNOverlapsShortForms() bool {
 
 func lastLabel(name string) string {
 	return name[strings.LastIndex(name, ".")+1:]
+}
+
+// EffectiveTrustDomain returns the authority of the SPIFFE IDs: TrustDomain
+// when it is set, else the effective cluster FQDN, so an install without
+// --trust-domain keeps the IDs of earlier releases (ADR-0009).
+func (o Options) EffectiveTrustDomain() string {
+	if o.TrustDomain != "" {
+		return o.TrustDomain
+	}
+	if o.ClusterFQDN != "" {
+		return o.ClusterFQDN
+	}
+	return DefaultClusterFQDN
 }

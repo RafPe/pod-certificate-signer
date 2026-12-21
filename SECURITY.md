@@ -127,16 +127,17 @@ denies a request with an unrecognized signer-prefixed key or a malformed value.
 It does not use defaults for it.
 
 By default, the signer compares each requested `cn`, `san` and `uris` value with
-a verified identity set that it builds from the request's verified fields and
-the cluster FQDN ([#26](https://github.com/RafPe/pod-certificate-signer/issues/26),
+a verified identity set that it builds from the request's verified fields,
+the cluster FQDN and the optional SPIFFE trust domain ([#26](https://github.com/RafPe/pod-certificate-signer/issues/26),
 [#38](https://github.com/RafPe/pod-certificate-signer/issues/38),
 [#48](https://github.com/RafPe/pod-certificate-signer/issues/48)). The table in
 "Identity constraints" of
 [docs/configuration.md](docs/configuration.md#what-the-signer-compares) states
 what the signer compares for each field, input path and flag, its exceptions,
 its limits, and the containment steps for certificates that are already signed.
-[ADR-0001](docs/adr/0001-verified-identity-allowlist-boundary.md) and
-[ADR-0008](docs/adr/0008-single-label-short-identity-forms.md) record the
+[ADR-0001](docs/adr/0001-verified-identity-allowlist-boundary.md),
+[ADR-0008](docs/adr/0008-single-label-short-identity-forms.md) and
+[ADR-0009](docs/adr/0009-spiffe-trust-domain.md) (proposed) record the
 decisions.
 
 Residual exposure, and how to limit it:
@@ -146,6 +147,12 @@ Residual exposure, and how to limit it:
   authorization policy for the input paths that are on. The chart DNS SAN
   policy checks syntax and is not such a policy. See the escape hatch in
   [docs/configuration.md](docs/configuration.md#identity-constraints).
+- **`--trust-domain` (default unset) sets the authority of the SPIFFE IDs.**
+  Two clusters with the same trust domain issue the same IDs, so a verifier
+  cannot tell from the ID which cluster issued it. Give independent clusters
+  different trust domains and different CAs. The controller does not start
+  with the flag and `--allow-unverified-identities`. See "SPIFFE trust domain" in
+  [docs/configuration.md](docs/configuration.md#spiffe-trust-domain).
 - **`${...}` interpolation** resolves only from request fields that
   kube-apiserver verifies (`pod.name`, `pod.namespace`, `pod.uid`,
   `pod.serviceAccountName`, `node.name`). It also resolves the

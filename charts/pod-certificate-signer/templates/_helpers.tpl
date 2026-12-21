@@ -100,17 +100,6 @@ Create the name of the service account to use
 {{- end }}
 
 {{/*
-parseBool prints "true" or "false" for a value, as Go strconv.ParseBool
-reads it for the controller flags: 1, t, T, TRUE, true and True are true.
-Everything else, a missing value included, is false. The chart uses it so that
-a template check reads a value as the controller binary reads the rendered
-flag (a string "false" is false, not a non-empty string).
-*/}}
-{{- define "pod-certificate-signer.parseBool" -}}
-{{- has (toString .) (list "1" "t" "T" "TRUE" "true" "True") -}}
-{{- end -}}
-
-{{/*
 requireNamespacedIdentities prints "true" or "false" for
 signer.require_namespaced_identities. A missing key is false: a release
 installed before 3.2.1 and upgraded with --reuse-values has none, and the
@@ -129,6 +118,52 @@ true
 false
 {{- else -}}
 {{- fail (printf "signer.require_namespaced_identities must be true or false (a Go boolean spelling), got %q" $v) -}}
+{{- end -}}
+{{- else -}}
+false
+{{- end -}}
+{{- end -}}
+
+{{/*
+trustDomain prints the value of signer.trust_domain, or nothing when the key is
+missing. A missing key means the controller uses the cluster FQDN as the SPIFFE
+trust domain (ADR-0009). values.yaml does not set the key, so that Helm keeps an
+explicit null. A present value must be a string that follows the SPIFFE trust
+domain grammar: lowercase ASCII letters, digits, ".", "-" and "_", 1 to 255
+bytes, with no empty dot-separated label (ADR-0009). Any other value, an empty
+string or null included, fails the render.
+*/}}
+{{- define "pod-certificate-signer.trustDomain" -}}
+{{- if hasKey .Values.signer "trust_domain" -}}
+{{- $raw := .Values.signer.trust_domain -}}
+{{- if not (kindIs "string" $raw) -}}
+{{- fail (printf "signer.trust_domain must be a string, got %s; remove the key to use the cluster FQDN" (ternary "null" (kindOf $raw) (kindIs "invalid" $raw))) -}}
+{{- end -}}
+{{- if or (gt (len $raw) 255) (not (regexMatch "^[a-z0-9_-]+([.][a-z0-9_-]+)*$" $raw)) -}}
+{{- fail (printf "signer.trust_domain must be 1 to 255 bytes of labels of lowercase ASCII letters, digits, '-' or '_', separated by single dots, with no leading or trailing dot (a SPIFFE trust domain without scheme or port), got %q; remove the key to use the cluster FQDN" $raw) -}}
+{{- end -}}
+{{- $raw -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+allowUnverifiedIdentities prints "true" or "false" for
+signer.allow_unverified_identities. The chart accepts exactly the spellings
+that Go strconv.ParseBool accepts (1 t T TRUE true True 0 f F FALSE false
+False), and the Deployment and each conflict check use this one parsed value.
+A string with whitespace on either side fails the render, as it fails the Go
+flag. A missing key is false. Any other value fails the render.
+*/}}
+{{- define "pod-certificate-signer.allowUnverifiedIdentities" -}}
+{{- if hasKey .Values.signer "allow_unverified_identities" -}}
+{{- $raw := .Values.signer.allow_unverified_identities -}}
+{{- $v := ternary "null" (toString $raw) (kindIs "invalid" $raw) -}}
+{{- if has $v (list "1" "t" "T" "TRUE" "true" "True") -}}
+true
+{{- else if has $v (list "0" "f" "F" "FALSE" "false" "False") -}}
+false
+{{- else -}}
+{{- fail (printf "signer.allow_unverified_identities must be true or false (a Go boolean spelling), got %q" (toString $raw)) -}}
 {{- end -}}
 {{- else -}}
 false

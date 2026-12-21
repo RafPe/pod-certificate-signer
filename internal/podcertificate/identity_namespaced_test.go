@@ -122,7 +122,7 @@ func TestDottedShortFormsDeniedOnEveryPath(t *testing.T) {
 func TestDottedServiceAccountDeniesTheWholeRequest(t *testing.T) {
 	config, err := buildConfig(t, pathRequest, "web", "prod", "team.api", "-san",
 		"${pod.name}.${pod.namespace}.svc,${pod.serviceAccountName}.${pod.namespace}", Options{})
-	requireDenial(t, config, err, `"team.api.prod" `+reasonNotVerified)
+	requireDenial(t, config, err, reasonNotVerified+`: "team.api.prod"`)
 }
 
 // With --require-namespaced-identities, every short form is denied for every
@@ -232,7 +232,7 @@ func TestNamespacedIdentitiesDefaultCertificate(t *testing.T) {
 			if !reflect.DeepEqual(config.DNSNames, want) {
 				t.Errorf("DNSNames = %v, want %v", config.DNSNames, want)
 			}
-			strictSet := verifiedIdentities(pcr, DefaultClusterFQDN, true)
+			strictSet := verifiedIdentities(pcr, DefaultClusterFQDN, DefaultClusterFQDN, true)
 			for _, name := range config.DNSNames {
 				if _, ok := strictSet[name]; !ok {
 					t.Errorf("DNS name %q is not in the namespace-bound set", name)
@@ -270,7 +270,7 @@ func TestNamespacedIdentitiesLongLabel(t *testing.T) {
 func TestNamespacedVerifiedIdentitiesSet(t *testing.T) {
 	pcr, _ := dottedRequest("web", "prod", "api", nil)
 	got := slices.Sorted(func(yield func(string) bool) {
-		for k := range verifiedIdentities(pcr, DefaultClusterFQDN, true) {
+		for k := range verifiedIdentities(pcr, DefaultClusterFQDN, DefaultClusterFQDN, true) {
 			if !yield(k) {
 				return
 			}
@@ -707,13 +707,22 @@ func TestShortIdentityNoticeNamesTheField(t *testing.T) {
 // testResolver builds the resolver that NewConfig builds for a request, with
 // RequireNamespacedIdentities on.
 func testResolver(podName, ns, sa string, interpolation bool) *annotationResolver {
+	return testResolverWith(podName, ns, sa, Options{RequireNamespacedIdentities: true, EnableInterpolation: interpolation})
+}
+
+// testResolverWith builds the resolver that NewConfig builds for a request
+// under opts, with the verified set of the effective trust domain.
+func testResolverWith(podName, ns, sa string, opts Options) *annotationResolver {
 	pcr, pod := dottedRequest(podName, ns, sa, nil)
-	opts := Options{RequireNamespacedIdentities: true, EnableInterpolation: interpolation, ClusterFQDN: DefaultClusterFQDN}
+	if opts.ClusterFQDN == "" {
+		opts.ClusterFQDN = DefaultClusterFQDN
+	}
+	td := opts.EffectiveTrustDomain()
 	return &annotationResolver{
 		pcr: pcr, pod: pod, csr: testCSR(nil), signerName: testSignerName,
-		vars: interpolationVars(pcr, DefaultClusterFQDN), opts: opts,
-		verified: verifiedIdentities(pcr, DefaultClusterFQDN, true),
-		short:    shortIdentities(pcr, DefaultClusterFQDN),
+		vars: interpolationVars(pcr, opts.ClusterFQDN), opts: opts,
+		verified: verifiedIdentities(pcr, opts.ClusterFQDN, td, opts.RequireNamespacedIdentities),
+		short:    shortIdentities(pcr, opts.ClusterFQDN, td),
 	}
 }
 

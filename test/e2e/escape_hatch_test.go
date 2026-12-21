@@ -106,14 +106,14 @@ func defineEscapeHatchInvariantTests() {
 				podAnnotations: map[string]string{
 					signerName + "-san": "not_a_dns_name.example.org",
 				},
-			}, `DNS name "not_a_dns_name.example.org" is invalid`),
+			}, `invalid DNS name (`),
 
 			Entry("a malformed IP address", certTestPod{
 				name: "pcs-hatch-bad-ip",
 				userAnnotations: map[string]string{
 					signerName + "-ip-san": "10.96.0.999",
 				},
-			}, `invalid IP address "10.96.0.999"`),
+			}, `invalid IP address: "10.96.0.999"`),
 
 			Entry("a URI with no scheme", certTestPod{
 				name: "pcs-hatch-bad-uri",
@@ -127,21 +127,21 @@ func defineEscapeHatchInvariantTests() {
 				userAnnotations: map[string]string{
 					signerName + "-eku": "sign-anything",
 				},
-			}, `unknown extended key usage "sign-anything"`),
+			}, `unknown extended key usage (valid: client, server): "sign-anything"`),
 
 			Entry("an unparseable duration", certTestPod{
 				name: "pcs-hatch-bad-duration",
 				userAnnotations: map[string]string{
 					signerName + "-duration": "2 hours",
 				},
-			}, `invalid duration "2 hours"`),
+			}, `invalid duration (unknown unit " hours"; want a Go duration such as 24h or 90m): "2 hours"`),
 
 			Entry("an unparseable refresh window", certTestPod{
 				name: "pcs-hatch-bad-refresh",
 				userAnnotations: map[string]string{
 					signerName + "-refresh": "soon",
 				},
-			}, `invalid duration "soon"`),
+			}, `invalid duration (invalid duration syntax; want a Go duration such as 24h or 90m): "soon"`),
 		)
 	})
 }

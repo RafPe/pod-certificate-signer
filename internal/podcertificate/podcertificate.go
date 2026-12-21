@@ -27,6 +27,12 @@ type Options struct {
 	// ClusterFQDN is used in the default DNS names. Empty means
 	// [DefaultClusterFQDN].
 	ClusterFQDN string
+	// TrustDomain is the authority of the two SPIFFE IDs in the verified
+	// identity set. Empty means the effective ClusterFQDN (see
+	// [Options.EffectiveTrustDomain]). It changes no DNS name and not the
+	// ${cluster.fqdn} placeholder. It cannot be combined with
+	// AllowUnverifiedIdentities. See ADR-0009.
+	TrustDomain string
 	// EnableInterpolation allows ${...} placeholders in every configuration
 	// value, resolved from the apiserver-verified fields of the
 	// PodCertificateRequest (see [interpolationVars]). When disabled, values
@@ -123,8 +129,9 @@ func NewConfig(
 	// and selected CSR DNS names are compared with the verified identity set.
 	// A nil set means the constraint is off.
 	if !opts.AllowUnverifiedIdentities {
-		resolver.verified = verifiedIdentities(pcr, opts.ClusterFQDN, opts.RequireNamespacedIdentities)
-		resolver.short = shortIdentities(pcr, opts.ClusterFQDN)
+		trustDomain := opts.EffectiveTrustDomain()
+		resolver.verified = verifiedIdentities(pcr, opts.ClusterFQDN, trustDomain, opts.RequireNamespacedIdentities)
+		resolver.short = shortIdentities(pcr, opts.ClusterFQDN, trustDomain)
 	}
 
 	// The pod author bounds the certificate lifetime via the projected

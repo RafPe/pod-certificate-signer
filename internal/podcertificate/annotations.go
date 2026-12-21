@@ -288,16 +288,26 @@ func (r *annotationResolver) checkIdentities(kind, field string, values []string
 		return nil
 	}
 	if !r.opts.RequireNamespacedIdentities {
-		return validateVerifiedIdentities(kind, values, r.verified)
+		if r.opts.TrustDomain == "" {
+			return validateVerifiedIdentities(kind, values, r.verified)
+		}
+		// --trust-domain cannot be combined with --allow-unverified-identities,
+		// so the denial does not advise that flag (ADR-0009).
+		for _, value := range values {
+			if _, ok := r.verified[value]; !ok {
+				return fmt.Errorf("%s is not derived from a verified pod identity: %s; %s", kind, outcome.QuoteValue(value), r.trustDomainAdvice(field))
+			}
+		}
+		return nil
 	}
 	for _, value := range values {
 		if _, ok := r.verified[value]; ok {
 			continue
 		}
 		if _, ok := r.short[value]; ok {
-			return fmt.Errorf("%s %q is a short name, and --require-namespaced-identities denies it; %s", kind, value, r.namespacedHint(field))
+			return fmt.Errorf("%s is a short name, and --require-namespaced-identities denies it: %s; %s", kind, outcome.QuoteValue(value), r.namespacedHint(field))
 		}
-		return fmt.Errorf("%s %q is not derived from a verified pod identity; %s", kind, value, r.namespacedHint(field))
+		return fmt.Errorf("%s is not derived from a verified pod identity: %s; %s", kind, outcome.QuoteValue(value), r.namespacedHint(field))
 	}
 	return nil
 }
@@ -329,11 +339,20 @@ func (r *annotationResolver) namespacedSuggestions(field string) []suggestion {
 	var out []suggestion
 	switch field {
 	case fieldURIs:
-		for _, p := range []string{
-			"spiffe://${cluster.fqdn}/ns/${pod.namespace}/sa/${pod.serviceAccountName}",
-			"spiffe://${cluster.fqdn}/ns/${pod.namespace}/pod/${pod.name}",
-		} {
-			out = append(out, r.suggest(p))
+		// The SPIFFE IDs come from the same candidates as the verified set,
+		// so a hint proposes exactly the IDs that the set holds (ADR-0009).
+		// No placeholder expands to a trust domain that is set apart from
+		// the cluster FQDN, so then the hint holds the trust domain itself.
+		authority := "${cluster.fqdn}"
+		if r.opts.TrustDomain != "" {
+			authority = r.opts.TrustDomain
+		}
+		for _, id := range spiffeIDCandidates(r.pcr, r.opts.EffectiveTrustDomain()) {
+			if r.opts.EnableInterpolation {
+				out = append(out, suggestion{shown: id.placeholder(authority), resolved: id.String()})
+			} else {
+				out = append(out, suggestion{shown: id.String(), resolved: id.String()})
+			}
 		}
 	case fieldCN:
 		s := r.suggest("${pod.name}.${pod.namespace}.svc.${cluster.fqdn}")
@@ -374,6 +393,9 @@ func (r *annotationResolver) namespacedHint(field string) string {
 		}
 		return fmt.Sprintf("replace the value of %s with %s, or remove %s", field, joinShown(list), field)
 	case fieldURIs:
+		if len(list) == 0 {
+			return fmt.Sprintf("remove %s; the request names no pod and no service account, so it has no SPIFFE ID", field)
+		}
 		return fmt.Sprintf("replace the value of %s with %s", field, joinShown(list))
 	case fieldCSRDNS:
 		if len(list) == 0 {
@@ -386,6 +408,23 @@ func (r *annotationResolver) namespacedHint(field string) string {
 		}
 		return fmt.Sprintf("replace the value of %s with %s", field, joinShown(list))
 	}
+}
+
+// trustDomainAdvice is the advice of an ordinary-mode denial when
+// --trust-domain is set. For the uris field it proposes the SPIFFE IDs of the
+// request. It proposes ${...} placeholders only while interpolation is on.
+func (r *annotationResolver) trustDomainAdvice(field string) string {
+	if field == fieldURIs {
+		ids := r.namespacedSuggestions(fieldURIs)
+		if len(ids) == 0 {
+			return "the request names no pod and no service account, so it has no SPIFFE ID"
+		}
+		return "the SPIFFE IDs of this pod are " + joinShown(ids)
+	}
+	if r.opts.EnableInterpolation {
+		return "build it from ${...} interpolation of verified fields"
+	}
+	return "use a value derived from the pod name, the namespace or the service account"
 }
 
 // noValidDNSHint is the hint when no DNS name of the pod passes the DNS syntax
@@ -407,13 +446,16 @@ func (r *annotationResolver) noValidDNSHint(field, uris string) string {
 // DNS SANs were omitted for a pod-name label over 63 characters, so no DNS
 // name of the pod is valid and only a URI SAN can help.
 func (r *annotationResolver) noSANHint() string {
-	return "the pod name has a label over 63 characters, so set the uris annotation to " +
-		joinShown(r.namespacedSuggestions(fieldURIs)[:1])
+	uris := r.namespacedSuggestions(fieldURIs)
+	if len(uris) == 0 {
+		return "the pod name has a label over 63 characters, and the request has no SPIFFE ID to propose"
+	}
+	return "the pod name has a label over 63 characters, so set the uris annotation to " + joinShown(uris[:1])
 }
 
 // eventNoteMaxBytes is the Kubernetes limit for the note of an events.k8s.io/v1
 // Event. A notice message becomes such a note.
-const eventNoteMaxBytes = 1024
+const eventNoteMaxBytes = outcome.EventNoteMaxBytes
 
 // shortNoticeMaxNames bounds how many names the deprecation notice lists.
 const shortNoticeMaxNames = 5
@@ -468,13 +510,8 @@ func (r *annotationResolver) shortIdentityNotice(config *Config) (Notice, bool) 
 }
 
 // truncateBytes cuts s to at most limit bytes, ending with "..." when it cuts.
-// The names in a notice are ASCII DNS names, so a byte cut does not split a
-// character.
 func truncateBytes(s string, limit int) string {
-	if len(s) <= limit {
-		return s
-	}
-	return s[:limit-3] + "..."
+	return outcome.TruncateMessage(s, limit)
 }
 
 // errUnverifiedIPSAN states the one IP SAN policy: an IP has no verified
@@ -485,12 +522,18 @@ func truncateBytes(s string, limit int) string {
 var (
 	errUnverifiedIPSAN = errors.New("IP SANs are not derived from a verified pod identity and are denied; start the controller with --allow-unverified-identities to allow them")
 	errNamespacedIPSAN = errors.New("IP SANs are not derived from a verified pod identity and are denied; --require-namespaced-identities allows no IP SAN")
+	// errTrustDomainIPSAN does not advise --allow-unverified-identities,
+	// which cannot be combined with --trust-domain (ADR-0009).
+	errTrustDomainIPSAN = errors.New("IP SANs are not derived from a verified pod identity and are denied; a signer with --trust-domain set issues no IP SAN")
 )
 
 // ipSANDenial returns the IP SAN denial for the configured flags.
 func (r *annotationResolver) ipSANDenial() error {
-	if r.opts.RequireNamespacedIdentities {
+	switch {
+	case r.opts.RequireNamespacedIdentities:
 		return errNamespacedIPSAN
+	case r.opts.TrustDomain != "":
+		return errTrustDomainIPSAN
 	}
 	return errUnverifiedIPSAN
 }
@@ -587,7 +630,8 @@ func (r *annotationResolver) duration(suffix AnnotationSuffix, def time.Duration
 	*field = source
 	d, err := time.ParseDuration(value)
 	if err != nil {
-		return 0, r.annotationError(suffix, fmt.Errorf("invalid duration %q: %w", value, err))
+		return 0, r.annotationError(suffix, fmt.Errorf("invalid duration (%s; want a Go duration such as 24h or 90m): %s",
+			durationParseCause(err), outcome.QuoteValue(value)))
 	}
 	return d, nil
 }
@@ -614,7 +658,7 @@ func parseEKU(value string) ([]x509.ExtKeyUsage, error) {
 		case "server":
 			usages = append(usages, x509.ExtKeyUsageServerAuth)
 		default:
-			return nil, fmt.Errorf("unknown extended key usage %q (valid: client, server)", token)
+			return nil, fmt.Errorf("unknown extended key usage (valid: client, server): %s", outcome.QuoteValue(token))
 		}
 	}
 
@@ -632,7 +676,7 @@ func parseIPs(value string) ([]net.IP, error) {
 	for _, ipStr := range ipStrings {
 		ip := net.ParseIP(ipStr)
 		if ip == nil {
-			return nil, fmt.Errorf("invalid IP address %q", ipStr)
+			return nil, fmt.Errorf("invalid IP address: %s", outcome.QuoteValue(ipStr))
 		}
 		ips = append(ips, ip)
 	}
@@ -651,13 +695,44 @@ func parseURIs(value string) ([]*url.URL, error) {
 	for _, uriStr := range uriStrings {
 		uri, err := url.Parse(uriStr)
 		if err != nil {
-			return nil, fmt.Errorf("invalid URI %q: %w", uriStr, err)
+			return nil, fmt.Errorf("invalid URI (%s): %s", uriParseCause(err), outcome.QuoteValue(uriStr))
 		}
 		if uri.Scheme == "" {
-			return nil, fmt.Errorf("invalid URI %q: missing scheme", uriStr)
+			return nil, fmt.Errorf("invalid URI (missing scheme): %s", outcome.QuoteValue(uriStr))
 		}
 		uris = append(uris, uri)
 	}
 
 	return uris, nil
+}
+
+// uriParseCauseMaxBytes bounds the parser cause in a URI denial.
+const uriParseCauseMaxBytes = 128
+
+// uriParseCause returns the cause of a url.Parse error without the copy of
+// the input that url.Error adds. The cause can still quote a part of the
+// input, such as a port, so it is cut at uriParseCauseMaxBytes.
+func uriParseCause(err error) string {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		err = urlErr.Err
+	}
+	return outcome.TruncateMessage(err.Error(), uriParseCauseMaxBytes)
+}
+
+// durationParseCauseMaxBytes bounds the parser cause in a duration denial.
+const durationParseCauseMaxBytes = 64
+
+// durationParseCause returns the cause category of a time.ParseDuration
+// error, such as `unknown unit "q"` or "missing unit", without the copy of
+// the whole value that the time package appends. The unit can be long, so the
+// cause is cut at durationParseCauseMaxBytes.
+func durationParseCause(err error) string {
+	msg := strings.TrimPrefix(err.Error(), "time: ")
+	// The time package quotes the value, so an unescaped ` in duration "`
+	// only separates the cause from that copy.
+	if cause, _, found := strings.Cut(msg, ` in duration "`); found {
+		return outcome.TruncateMessage(cause, durationParseCauseMaxBytes)
+	}
+	return "invalid duration syntax"
 }

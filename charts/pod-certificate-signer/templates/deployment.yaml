@@ -1,7 +1,12 @@
-{{- $allowUnverified := include "pod-certificate-signer.parseBool" .Values.signer.allow_unverified_identities | eq "true" }}
+{{- $allowUnverifiedValue := include "pod-certificate-signer.allowUnverifiedIdentities" . }}
+{{- $allowUnverified := eq $allowUnverifiedValue "true" }}
 {{- $requireNamespaced := include "pod-certificate-signer.requireNamespacedIdentities" . | eq "true" }}
 {{- if and $allowUnverified $requireNamespaced }}
 {{- fail "signer.allow_unverified_identities and signer.require_namespaced_identities cannot both be true: allow_unverified_identities turns off the verified identity set that require_namespaced_identities limits" }}
+{{- end }}
+{{- $trustDomain := include "pod-certificate-signer.trustDomain" . }}
+{{- if and $allowUnverified $trustDomain }}
+{{- fail "signer.trust_domain cannot be combined with signer.allow_unverified_identities true: allow_unverified_identities turns off the verified identity set whose SPIFFE IDs trust_domain sets" }}
 {{- end }}
 apiVersion: apps/v1
 kind: Deployment
@@ -59,6 +64,10 @@ spec:
             - --ca-key-path={{ include "pod-certificate-signer.caKeyPath" . }}
             - --signer-name={{ .Values.signer.name }}
             - --cluster-fqdn={{ .Values.signer.cluster_fqdn }}
+            {{- /* Rendered only when set: without it the controller uses the cluster FQDN, and an older binary exits on an unknown flag (ADR-0009). */}}
+            {{- with $trustDomain }}
+            - --trust-domain={{ . }}
+            {{- end }}
             - --health-probe-bind-address={{ .Values.health.bind_address }}
             - --zap-log-level={{ .Values.log.level }}
             - --zap-encoder={{ .Values.log.encoder }}
@@ -71,7 +80,7 @@ spec:
             - --require-ca-history={{ .Values.signer.require_ca_history }}
             - --enable-annotation-interpolation={{ .Values.signer.enable_annotation_interpolation }}
             - --honor-csr-sans={{ .Values.signer.honor_csr_sans }}
-            - --allow-unverified-identities={{ .Values.signer.allow_unverified_identities }}
+            - --allow-unverified-identities={{ $allowUnverifiedValue }}
             {{- /* Rendered only when true: a 3.2.0 binary (an image pinned to 3.2.0) exits on an unknown flag. */}}
             {{- if $requireNamespaced }}
             - --require-namespaced-identities=true
