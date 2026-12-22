@@ -47,6 +47,11 @@ KIND_CONFIG_E2E ?= $(SRC_ROOT)/kind/kind-config.yaml
 # Image tag of the manager that the e2e suite builds and loads into Kind. Set a
 # tag of your own when two e2e runs share one Docker host.
 E2E_IMAGE ?= example.com/pcs:v0.0.1
+# Expected state of the PodCertificateMLDSA gate on the e2e cluster: on, off,
+# or empty. With on, the run fails unless kube-apiserver has the gate enabled
+# and every ML-DSA issuance spec passes. With off, the run fails if the gate is
+# enabled. Empty detects the gate and skips the ML-DSA issuance specs without it.
+E2E_EXPECT_MLDSA ?=
 
 ##@ General
 
@@ -153,6 +158,7 @@ test-e2e: fmt vet ## Run the e2e tests. Expected an isolated environment using K
 		IMAGE=$(IMAGE) \
 		E2E_IMAGE=$(E2E_IMAGE) \
 		E2E_WORKLOAD_IMAGE=$(E2E_WORKLOAD_IMAGE) \
+		E2E_EXPECT_MLDSA=$(E2E_EXPECT_MLDSA) \
 		KIND=$(shell $(GOCMD) tool -modfile $(TOOLS_MOD_FILE) -n kind) \
 		KIND_CLUSTER=$(KIND_CLUSTER_E2E) \
 		CERT_MANAGER_INSTALL_SKIP=true \
