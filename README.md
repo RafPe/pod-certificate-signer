@@ -37,6 +37,8 @@ It also publishes that CA as a `ClusterTrustBundle`.
 ## Quickstart
 
 Prerequisites: Kubernetes 1.37+, Helm 3+, and a signing CA (see [prerequisites](./docs/getting-started.md#prerequisites)).
+The ML-DSA key types `MLDSA44`, `MLDSA65` and `MLDSA87` also need Kubernetes 1.38 with the `PodCertificateMLDSA` feature gate on kube-apiserver and on the kubelets.
+Without the gate, kube-apiserver refuses the pod at admission, and the signer does not see a request (see [Key types](./docs/configuration.md#key-types)).
 
 The chart requires `signer.name` and a CA source.
 Create a Secret from your CA, then install the published OCI chart:
