@@ -37,6 +37,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/version"
+	"k8s.io/client-go/discovery"
 
 	"github.com/rafpe/kubernetes-podcertificate-signer/internal/outcome"
 	"github.com/rafpe/kubernetes-podcertificate-signer/internal/podcertificate"
@@ -134,8 +136,14 @@ var _ = Describe("PodCertificateRequest Controller", func() {
 	Context("When the request carries an ML-DSA key", func() {
 		// Kubernetes 1.37 has no ML-DSA key type: kube-apiserver refuses the
 		// request at admission, so the signer never sees it. Kubernetes 1.38
-		// admits it, and the signer must then issue a leaf for that key.
-		It("is refused by a 1.37 API server and issued by one that admits it", func() {
+		// admits a direct request with a valid ML-DSA stub CSR, and the signer
+		// must then issue a leaf for that key. The spec reads the server version
+		// first, so each version must show its own result.
+		It("is refused by a 1.37 API server and issued by a 1.38 API server", func() {
+			minor := apiServerMinorVersion()
+			By(fmt.Sprintf("reading the envtest API server version: 1.%d", minor))
+			Expect(minor).To(BeNumerically(">=", 37), "envtest API server 1.%d is older than the supported 1.37", minor)
+
 			key, err := mldsa.GenerateKey(mldsa.MLDSA65())
 			Expect(err).NotTo(HaveOccurred())
 			stub, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{}, key)
@@ -143,11 +151,13 @@ var _ = Describe("PodCertificateRequest Controller", func() {
 
 			pcr := newPodAndRequest("mldsa", testSignerName, nil, stub)
 			err = k8sClient.Create(ctx, pcr)
-			if err != nil {
+			if minor == 37 {
+				Expect(err).To(HaveOccurred(), "a 1.37 API server must refuse an ML-DSA request")
 				Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected an Invalid error, got %v", err)
 				Expect(err.Error()).To(ContainSubstring("unknown public key type"))
 				return
 			}
+			Expect(err).NotTo(HaveOccurred(), "a 1.%d API server must admit an ML-DSA request", minor)
 			DeferCleanup(func() {
 				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, pcr))).To(Succeed())
 			})
@@ -339,4 +349,18 @@ func TestDeniedIsTerminal(t *testing.T) {
 	if te.kind != outcome.Denied || te.reason != outcome.UnsupportedKeyType {
 		t.Fatalf("kind, reason = %q, %q, want %q, %q", te.kind, te.reason, outcome.Denied, outcome.UnsupportedKeyType)
 	}
+}
+
+// apiServerMinorVersion returns the minor version of the envtest API server.
+func apiServerMinorVersion() int {
+	GinkgoHelper()
+
+	dc, err := discovery.NewDiscoveryClientForConfig(cfg)
+	Expect(err).NotTo(HaveOccurred())
+	info, err := dc.ServerVersion()
+	Expect(err).NotTo(HaveOccurred())
+	v, err := version.ParseGeneric(info.GitVersion)
+	Expect(err).NotTo(HaveOccurred(), "parse API server version %q", info.GitVersion)
+	Expect(v.Major()).To(Equal(uint(1)), "API server version %q", info.GitVersion)
+	return int(v.Minor())
 }
