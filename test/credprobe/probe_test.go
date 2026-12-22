@@ -472,16 +472,32 @@ func TestProbeSignsMessageWithEachKeyType(t *testing.T) {
 
 // A key that does not belong to the leaf must not pass the signature check,
 // so the check cannot succeed by verifying against the key it signed with.
+// Both keys are ML-DSA-65, so the check runs the ML-DSA verifier.
 func TestSignsMessageRejectsForeignLeaf(t *testing.T) {
 	f := newFixture(t, report.RoleServer)
 	key, err := mldsa.GenerateKey(mldsa.MLDSA65())
 	if err != nil {
 		t.Fatalf("generate key: %v", err)
 	}
-
-	r := &reporter{}
-	if r.checkSignsMessage(key, f.leaf) {
-		t.Fatalf("a signature by a foreign key verified against leaf %s", fingerprint(f.leaf))
+	other, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatalf("generate second key: %v", err)
 	}
-	requireFailed(t, r.report, report.CheckBundleSignsMessage)
+	ekus := []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+	ownLeaf := issueLeafForKey(t, f.ca, key, ekus, []string{testAllowedDNS})
+	foreignLeaf := issueLeafForKey(t, f.ca, other, ekus, []string{testAllowedDNS})
+
+	own := &reporter{}
+	if !own.checkSignsMessage(key, ownLeaf) {
+		t.Fatalf("a signature by the key did not verify against its own leaf %s\n%s", fingerprint(ownLeaf), own.report)
+	}
+
+	foreign := &reporter{}
+	if foreign.checkSignsMessage(key, foreignLeaf) {
+		t.Fatalf("a signature by a foreign key verified against leaf %s", fingerprint(foreignLeaf))
+	}
+	requireFailed(t, foreign.report, report.CheckBundleSignsMessage)
+	if !strings.Contains(foreign.report.String(), "mldsa: invalid signature") {
+		t.Fatalf("the check did not run the ML-DSA verifier\n%s", foreign.report)
+	}
 }
