@@ -1127,6 +1127,39 @@ signer:
       mountPath: /app/signer/ca
 ```
 
+#### Intermediate CAs
+
+The signing CA can be an intermediate CA. Put the signing CA first in
+`tls.crt` and its issuers after it, as cert-manager writes `tls.crt`. The
+signer returns this chain in each `certificateChain`: the leaf, the signing CA
+and then its issuers. It does not return a self-signed root at the end of
+`tls.crt`. Verifiers must hold that root as their trust anchor. When `tls.crt`
+holds only the signing CA, the chain is the leaf and the signing CA.
+
+The signer reads the chain each time that it loads the CA, so a CA reload also
+reloads the chain. It refuses the files in these cases:
+
+- The first certificate in `tls.crt` does not match `tls.key`.
+- A certificate in `tls.crt` is not signed by the certificate after it.
+- A certificate in `tls.crt` has expired, or its `notBefore` is more than 5
+  minutes in the future. This applies to the signing CA, to each issuer and to
+  a root at the end of the file.
+
+At startup the signer then does not start. On a reload it keeps the last good
+CA and chain and records a failed reload. Sign also checks each link of the
+chain that it returns. A broken link fails the request with `SigningFailed` and
+a `failed` audit record.
+
+A leaf `notAfter` is never later than the earliest `notAfter` in `tls.crt`.
+That certificate can be the signing CA, an intermediate, or the root. A
+verifier rejects a leaf when any certificate on its path has expired. When the
+requested lifetime ends after that `notAfter`, the signer does not issue a
+shorter certificate. It requeues the request with the `CASignerUnusable`
+reason, the same as for an expiring signing CA. A CA rotation then lets the
+request succeed. The gauge `ca_expiration_timestamp_seconds` reports this
+earliest `notAfter`, so the expiry alert in
+[operations.md](operations.md#metrics) also covers the intermediates.
+
 ### Metrics authentication
 
 The metrics endpoint (`:9090/metrics`) is **secure by default**

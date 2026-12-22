@@ -85,6 +85,16 @@ const metricsScrapePollInterval = 5 * time.Second
 func authorizeMetricsScrapes() {
 	GinkgoHelper()
 
+	// The cleanup of an earlier container deletes the scraper pod without
+	// waiting. A create while that pod terminates fails with AlreadyExists.
+	Eventually(func(g Gomega) {
+		cmd := exec.Command("kubectl", "get", "pod", metricsScraperPod, "-n", namespace,
+			"--ignore-not-found=true", "-o", "name")
+		out, err := utils.Run(cmd)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(out).To(BeEmpty(), "the scraper pod of an earlier container still exists")
+	}, 2*time.Minute, 2*time.Second).Should(Succeed())
+
 	cmd := exec.Command("kubectl", "create", "clusterrolebinding", metricsScrapeBinding,
 		"--clusterrole", metricsReaderClusterRole,
 		"--serviceaccount", fmt.Sprintf("%s:%s", namespace, serviceAccountName))

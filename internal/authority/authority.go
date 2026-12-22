@@ -4,6 +4,7 @@
 package authority
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/rand"
 	"crypto/sha256"
@@ -56,7 +57,19 @@ type CertificateAuthority struct {
 	// where a panic takes down the scrape rather than being recovered, and one
 	// stance for all of them is easier to trust than a per-method one.
 	certificate *x509.Certificate
-	signer      crypto.Signer
+	// chain holds the certificates that follow the CA certificate in the
+	// certificate file, issuer by issuer, without a self-signed root. Sign
+	// appends them after the CA, so a verifier that trusts only the root can
+	// build the path. It is empty when the file holds the CA alone. load
+	// replaces it together with certificate, so the two always match.
+	chain []*x509.Certificate
+	// expiry is the certificate in the certificate file with the earliest
+	// NotAfter: the signing CA, an issuer, or a self-signed root at the end of
+	// the file. Sign refuses a leaf that outlives it, because a verifier
+	// rejects a leaf once any certificate on its path has expired. load
+	// replaces it together with certificate and chain.
+	expiry *x509.Certificate
+	signer crypto.Signer
 	// previousCAs is the retained history of CAs that were current before the
 	// one loaded now. It is ordered by how recently each was current, least
 	// recent first, and keyed by certificate identity: a certificate appears at
@@ -68,10 +81,12 @@ type CertificateAuthority struct {
 	maxPreviousCAs int
 	backDate       time.Duration
 	logger         logr.Logger
-	// fingerprint is the SHA-256 of the loaded certificate's DER, used by load
-	// to tell a reload that changed the material from one that did not. It is
-	// content-based rather than file metadata, so a rotation that preserves
-	// mtime is still seen. Guarded by mu, like the fields it describes.
+	// fingerprint is the SHA-256 over the DER of every certificate in the
+	// loaded certificate file, used by load to tell a reload that changed the
+	// material from one that did not. It covers the chain too, so a re-issued
+	// intermediate under an unchanged CA is still seen. It is content-based
+	// rather than file metadata, so a rotation that preserves mtime is still
+	// seen. Guarded by mu, like the fields it describes.
 	fingerprint [sha256.Size]byte
 	mu          sync.Mutex
 
@@ -198,12 +213,25 @@ func (ca *CertificateAuthority) load() (bool, error) {
 		return false, wrap(err)
 	}
 
+	// tls.LoadX509KeyPair has already refused a first certificate that does
+	// not match the key. The rest of the file must be the issuer chain of
+	// that certificate, or the signer would publish a chain nobody can build.
+	chain, expiry, err := parseIssuerChain(caCert, keyPair.Certificate[1:], time.Now())
+	if err != nil {
+		return false, wrap(err)
+	}
+
 	signer, ok := keyPair.PrivateKey.(crypto.Signer)
 	if !ok {
 		return false, wrap(errors.New("private key does not implement crypto.Signer interface"))
 	}
 
-	fingerprint := sha256.Sum256(keyPair.Certificate[0])
+	digest := sha256.New()
+	for _, der := range keyPair.Certificate {
+		digest.Write(der)
+	}
+	var fingerprint [sha256.Size]byte
+	digest.Sum(fingerprint[:0])
 
 	ca.mu.Lock()
 	defer ca.mu.Unlock()
@@ -226,6 +254,8 @@ func (ca *CertificateAuthority) load() (bool, error) {
 	}
 
 	ca.certificate = caCert
+	ca.chain = chain
+	ca.expiry = expiry
 	ca.signer = signer
 	ca.fingerprint = fingerprint
 
@@ -235,6 +265,69 @@ func (ca *CertificateAuthority) load() (bool, error) {
 	ca.normalizePreviousCAs()
 
 	return true, nil
+}
+
+// parseIssuerChain parses the certificates that follow the CA certificate in
+// the certificate file and returns them without a trailing self-signed root.
+// The file holds the CA first and then its issuers, as cert-manager writes
+// tls.crt. Each certificate must be signed by the one after it, so a file
+// with a certificate out of order or from another hierarchy is refused rather
+// than published. Each certificate after the CA must also be valid at now,
+// with the clockSkewTolerance that the CA gets, because verifiers check the
+// validity of every certificate on the path, the root included. The root is
+// the trust anchor that verifiers already hold, so it is not sent; a CA that
+// is itself the root stays the only entry.
+//
+// It also returns the certificate in the file with the earliest NotAfter, the
+// CA included, so that Sign can bound the leaf lifetime by it. ADR-0012
+// records this decision.
+func parseIssuerChain(caCert *x509.Certificate, rest [][]byte, now time.Time) ([]*x509.Certificate, *x509.Certificate, error) {
+	chain := make([]*x509.Certificate, 0, len(rest))
+	expiry := caCert
+	for i, der := range rest {
+		cert, err := x509.ParseCertificate(der)
+		if err != nil {
+			return nil, nil, fmt.Errorf("parse chain certificate %d: %w", i+1, err)
+		}
+		if err := validateValidityPeriod(cert, now); err != nil {
+			return nil, nil, fmt.Errorf("chain certificate %d (%s): %w", i+1, cert.Subject, err)
+		}
+		if cert.NotAfter.Before(expiry.NotAfter) {
+			expiry = cert
+		}
+		chain = append(chain, cert)
+	}
+
+	if err := verifyChainLinks(append([]*x509.Certificate{caCert}, chain...)); err != nil {
+		return nil, nil, err
+	}
+
+	if n := len(chain); n > 0 && isSelfSigned(chain[n-1]) {
+		chain = chain[:n-1]
+	}
+
+	return chain, expiry, nil
+}
+
+// verifyChainLinks reports whether each certificate in chain is signed by the
+// certificate after it. It checks signatures and the issuer's CA constraints
+// only. It does not check validity periods or name constraints.
+func verifyChainLinks(chain []*x509.Certificate) error {
+	for i := 0; i+1 < len(chain); i++ {
+		child, parent := chain[i], chain[i+1]
+		if err := child.CheckSignatureFrom(parent); err != nil {
+			return fmt.Errorf("chain certificate %d (%s) is not signed by chain certificate %d (%s): %w",
+				i, child.Subject, i+1, parent.Subject, err)
+		}
+	}
+
+	return nil
+}
+
+// isSelfSigned reports whether cert names itself as its issuer and carries a
+// signature made with its own key.
+func isSelfSigned(cert *x509.Certificate) bool {
+	return bytes.Equal(cert.RawSubject, cert.RawIssuer) && cert.CheckSignatureFrom(cert) == nil
 }
 
 // clockSkewTolerance is how far ahead of the local clock a CA certificate's
@@ -258,11 +351,22 @@ func validateCACertificate(cert *x509.Certificate, now time.Time) error {
 	if (cert.KeyUsage & x509.KeyUsageCertSign) == 0 {
 		return errors.New("CA certificate cannot sign certificates")
 	}
+	if err := validateValidityPeriod(cert, now); err != nil {
+		return fmt.Errorf("CA certificate %w", err)
+	}
+
+	return nil
+}
+
+// validateValidityPeriod reports whether cert is valid at now, with
+// clockSkewTolerance on NotBefore. It applies to the signing CA and to each
+// issuer after it in the certificate file.
+func validateValidityPeriod(cert *x509.Certificate, now time.Time) error {
 	if now.Add(clockSkewTolerance).Before(cert.NotBefore) {
-		return errors.New("CA certificate is not yet valid")
+		return errors.New("is not yet valid")
 	}
 	if now.After(cert.NotAfter) {
-		return errors.New("CA certificate has expired")
+		return errors.New("has expired")
 	}
 
 	return nil
@@ -323,10 +427,15 @@ func (ca *CertificateAuthority) normalizePreviousCAs() {
 }
 
 // Sign issues a certificate for cfg under the current CA and returns it
-// together with the PEM chain (leaf, then CA).
+// together with the PEM chain: the leaf, the CA and then the CA's issuer chain
+// without the root (see parseIssuerChain).
+//
+// Sign checks every link of the chain it returns, from the leaf to the last
+// issuer, and returns a terminal error instead of a chain with a broken link.
 //
 // Failures caused by the CA itself - none loaded, an expired signer, or a
-// cfg.Duration that does not fit inside the remaining CA validity - wrap
+// cfg.Duration that does not fit inside the remaining validity of the CA and
+// of every certificate after it in the CA file - wrap
 // [ErrCASignerUnusable]; see its doc. Any other error is terminal.
 //
 // Sign parses the new certificate back from its DER. A certificate that
@@ -337,7 +446,7 @@ func (ca *CertificateAuthority) Sign(cfg *podcertificate.Config) (*podcertificat
 	// scrape or a reload never waits on a signing operation. A reload replaces
 	// these values rather than mutating them, so the copies stay consistent.
 	ca.mu.Lock()
-	caCert, caSigner, backDate := ca.certificate, ca.signer, ca.backDate
+	caCert, chain, expiry, caSigner, backDate := ca.certificate, ca.chain, ca.expiry, ca.signer, ca.backDate
 	ca.mu.Unlock()
 
 	if caCert == nil {
@@ -346,14 +455,20 @@ func (ca *CertificateAuthority) Sign(cfg *podcertificate.Config) (*podcertificat
 
 	now := time.Now()
 
+	// The leaf must not outlive any certificate in the CA file. An authority
+	// built without load has no expiry, and then the CA itself is the bound.
+	if expiry == nil {
+		expiry = caCert
+	}
+
 	notBefore := now.Add(-backDate)
-	if !notBefore.Before(caCert.NotAfter) {
-		return nil, fmt.Errorf("the signer has expired: NotAfter=%v: %w", caCert.NotAfter, ErrCASignerUnusable)
+	if !notBefore.Before(expiry.NotAfter) {
+		return nil, fmt.Errorf("the signer has expired: NotAfter=%v (%s): %w", expiry.NotAfter, expiry.Subject, ErrCASignerUnusable)
 	}
 
 	notAfter := notBefore.Add(cfg.Duration)
-	if notAfter.After(caCert.NotAfter) {
-		return nil, fmt.Errorf("certificate validity period exceeds the signer CA validity: notAfter=%v, caNotAfter=%v: %w", notAfter, caCert.NotAfter, ErrCASignerUnusable)
+	if notAfter.After(expiry.NotAfter) {
+		return nil, fmt.Errorf("certificate validity period exceeds the signer CA validity: notAfter=%v, caNotAfter=%v (%s): %w", notAfter, expiry.NotAfter, expiry.Subject, ErrCASignerUnusable)
 	}
 	if notAfter.Before(now) {
 		return nil, fmt.Errorf("certificate not after is in the past: %v", notAfter)
@@ -400,9 +515,18 @@ func (ca *CertificateAuthority) Sign(cfg *podcertificate.Config) (*podcertificat
 		return nil, fmt.Errorf("parse certificate for public key type %T: %w", cfg.PublicKey, err)
 	}
 
+	// Issued certificate first, then the CA that signed it, then its issuers.
+	emitted := append([]*x509.Certificate{leaf, caCert}, chain...)
+	if err := verifyChainLinks(emitted); err != nil {
+		return nil, fmt.Errorf("refuse to emit a broken certificate chain for %s: %w", cfg.CommonName, err)
+	}
+	var chainPEM []byte
+	for _, cert := range emitted {
+		chainPEM = append(chainPEM, certificatePEM(cert.Raw)...)
+	}
+
 	return &podcertificate.Certificate{
-		// Issued certificate first, then the CA that signed it.
-		CertificateChain: string(certificatePEM(issuedCertificate)) + string(certificatePEM(caCert.Raw)),
+		CertificateChain: string(chainPEM),
 		Leaf:             leaf,
 		Issuer:           caCert,
 		Config:           cfg,
@@ -436,7 +560,9 @@ func (ca *CertificateAuthority) TrustBundlePEM() []byte {
 	return bundle
 }
 
-// CertificateNotAfter reports when the loaded CA certificate expires. It is
+// CertificateNotAfter reports the earliest NotAfter in the loaded CA file: the
+// CA certificate or one of its issuers. Sign refuses a leaf that outlives it,
+// so it is when the signer stops being able to issue. It is
 // safe for concurrent use: it takes mu, copies a scalar and releases, so a
 // caller reading it on a metrics scrape does not hold the lock across signing.
 // With no certificate loaded it reports the zero time, which the collector
@@ -450,7 +576,11 @@ func (ca *CertificateAuthority) CertificateNotAfter() time.Time {
 		return time.Time{}
 	}
 
-	return ca.certificate.NotAfter
+	if ca.expiry == nil {
+		return ca.certificate.NotAfter
+	}
+
+	return ca.expiry.NotAfter
 }
 
 // TrustBundleSize reports how many certificates the in-memory trust bundle

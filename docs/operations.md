@@ -314,7 +314,8 @@ expressions find them:
 # The signer is about to be unable to issue a default-duration (24h)
 # certificate. Past this point requests requeue and pods sit in
 # ContainerCreating. The request gets no condition, only a rate-limited
-# CASignerUnusable warning event.
+# CASignerUnusable warning event. The gauge reports the earliest expiry in
+# tls.crt: the signing CA, an intermediate or the root.
 podcertificatesigner_ca_expiration_timestamp_seconds - time() < 86400
 
 # The reload loop has stopped. It reloads every 60s regardless of events, so
