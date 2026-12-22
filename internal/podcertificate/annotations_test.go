@@ -68,6 +68,7 @@ func TestKeyUsagePerAlgorithm(t *testing.T) {
 		{x509.RSA, x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment},
 		{x509.ECDSA, x509.KeyUsageDigitalSignature},
 		{x509.Ed25519, x509.KeyUsageDigitalSignature},
+		{x509.MLDSA, x509.KeyUsageDigitalSignature},
 	}
 	for _, tc := range cases {
 		config, err := NewConfig(context.Background(), testPCR(nil), testPod(nil), testCSR(&CSR{PublicKeyAlgorithm: tc.alg}), Options{})

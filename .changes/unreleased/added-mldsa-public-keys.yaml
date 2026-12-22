@@ -1,0 +1,2 @@
+kind: Added
+body: Added issuance for the ML-DSA public keys of `podCertificate` projections with `keyType` `MLDSA44`, `MLDSA65` or `MLDSA87`, which need Kubernetes 1.38 with the `PodCertificateMLDSA` feature gate on kube-apiserver and on the kubelets (ADR-0011).

@@ -1,9 +1,10 @@
 # Configuration
 
-This page describes every setting you can change. It covers four topics:
+This page describes every setting you can change. It covers five topics:
 
 - the certificate annotation contract for each request
 - the identity constraints
+- the supported key types
 - the controller CLI flags
 - the Helm values, with the recommended production settings
 
@@ -898,6 +899,80 @@ source. It does this both with the default constraints and with
 set. It does not permit malformed DNS identities. The policy is a syntax check,
 not an authorization policy.
 
+## Key types
+
+Kubelet generates the key pair for the `keyType` of the `podCertificate`
+projection. The signer issues a leaf for that public key with the configured
+CA. The CA key type does not depend on the leaf key type.
+
+| `keyType` | Leaf public key | Key usage | Kubernetes |
+| --- | --- | --- | --- |
+| `RSA3072`, `RSA4096` | RSA | `digitalSignature`, `keyEncipherment` | 1.37+ |
+| `ECDSAP256`, `ECDSAP384`, `ECDSAP521` | ECDSA | `digitalSignature` | 1.37+ |
+| `ED25519` | Ed25519 | `digitalSignature` | 1.37+ |
+| `MLDSA44`, `MLDSA65`, `MLDSA87` | ML-DSA (FIPS 204) | `digitalSignature` | 1.38+, `PodCertificateMLDSA` feature gate |
+
+The identity, lifetime and authorization rules are the same for every key
+type. The signer denies a request with any other key with reason
+`UnsupportedKeyType`, and a request whose stub CSR does not parse with the same
+reason.
+
+The workload selects the algorithm with `keyType`. Kube-apiserver checks the
+key type, the RSA modulus size, the ECDSA curve and the ML-DSA parameter set
+when it admits the pod and the PodCertificateRequest. The signer accepts each
+key family of the table in an admitted request. It has no separate algorithm
+policy and no flag that limits the key types.
+
+### ML-DSA keys (Kubernetes 1.38)
+
+Kubernetes 1.38 adds the ML-DSA key types behind the `PodCertificateMLDSA`
+feature gate. The gate is beta. It is on by default only when the minimum
+compatibility version of the cluster is 1.38. The gate is a prerequisite for a
+new pod that requests an ML-DSA key and for the kubelet that generates the key.
+Enable it on kube-apiserver and on every kubelet that runs ML-DSA workloads,
+for example `--feature-gates=PodCertificateMLDSA=true`. Without the gate,
+kube-apiserver refuses a new pod that requests an ML-DSA key, and kubelet
+creates no request for it.
+
+The gate does not apply to PodCertificateRequest objects. Kube-apiserver 1.38
+admits a PodCertificateRequest with a valid ML-DSA stub CSR also when the gate
+is off. Thus a client that is authorized to create PodCertificateRequests can
+send an ML-DSA request to the signer directly.
+
+Kubernetes 1.37 does not define the ML-DSA key types. Its kube-apiserver
+rejects a pod that requests `MLDSA44`, `MLDSA65` or `MLDSA87`, and no
+PodCertificateRequest reaches the signer. The other key types work as before.
+Kube-apiserver 1.37.0 returns this error:
+
+```text
+spec.volumes[0].projected.sources[0].podCertificate.keyType: Unsupported value: "MLDSA65": supported values: "RSA3072", "RSA4096", "ECDSAP256", "ECDSAP384", "ECDSAP521", "ED25519"
+```
+
+Kube-apiserver 1.37.0 also rejects a Deployment whose pod template requests an
+ML-DSA key. The error shows in the output of `kubectl apply`, with the field
+path `spec.template.spec.volumes[0]...`. The Deployment is not created, so no
+ReplicaSet and no ReplicaSet event exist.
+
+The signer needs no flag or Helm value for ML-DSA. Signer versions before the
+ML-DSA support deny these requests with reason `UnsupportedKeyType`.
+
+```yaml
+      volumes:
+        - name: x509
+          projected:
+            sources:
+              - podCertificate:
+                  signerName: example.org/signer
+                  keyType: MLDSA65   # or MLDSA44, MLDSA87
+                  credentialBundlePath: credentialbundle.pem
+```
+
+`examples/workload-pod-mldsa.yaml` is a complete pod. The bundle holds the
+ML-DSA private key in PKCS#8 form and the chain. Go 1.27 `crypto/mldsa` and
+`crypto/tls` (TLS 1.3) can use it. Clients that verify the leaf must support
+ML-DSA public keys. The CA signature on the leaf uses the algorithm of the CA
+key. ML-DSA CA keys are out of scope and not tested.
+
 ## Validation rules
 
 The controller does these validations by default:
@@ -927,8 +1002,8 @@ The controller does these validations by default:
    - `eku` accepts `client`, `server`, or both. An unknown token denies the
      request. The default is only `serverAuth`. With `--x509-svid-profile` the
      default is `clientAuth` and `serverAuth`, and only both are accepted. Certificates for non-RSA keys
-     have only the `digitalSignature` key usage. Certificates for RSA keys also
-     have `keyEncipherment`.
+     (ECDSA, Ed25519 and ML-DSA) have only the `digitalSignature` key usage.
+     Certificates for RSA keys also have `keyEncipherment`.
    - Each selected DNS SAN is a DNS-1123 subdomain. Each label has a maximum of
      63 characters, and the full name a maximum of 253 characters. The signer
      rejects invalid values. It does not shorten or change them. The signer

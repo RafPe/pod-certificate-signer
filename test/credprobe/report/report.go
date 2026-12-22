@@ -94,6 +94,10 @@ const (
 	// projected leaf certificate.
 	CheckBundleKeyMatchesLeaf = "bundle.keyMatchesLeaf"
 
+	// CheckBundleSignsMessage proves the workload can sign a message with the
+	// projected private key and verify the signature with the leaf public key.
+	CheckBundleSignsMessage = "bundle.signsMessage"
+
 	// CheckTrustFile covers the projected ClusterTrustBundle as a file.
 	CheckTrustFile = "trust.file"
 
@@ -148,6 +152,7 @@ func ExpectedChecks(role string) []string {
 		CheckBundleFile,
 		CheckBundleBlocks,
 		CheckBundleKeyMatchesLeaf,
+		CheckBundleSignsMessage,
 		CheckTrustFile,
 		CheckTrustOnlyCAs,
 		CheckTrustVerifiesLeaf,

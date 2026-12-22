@@ -94,6 +94,10 @@ design. The signer must validate it.
   existing ClusterTrustBundle. It validates each entry and drops entries that
   are not usable CAs, expired entries, duplicates and entries over the limit
   ([ADR-0004](docs/adr/0004-bootstrapped-previous-ca-history.md)).
+- The CA signs a leaf for an ML-DSA public key with its existing key. Thus an
+  ML-DSA leaf alone does not make the chain post-quantum. ML-DSA CA keys are
+  out of scope and not tested. An ML-DSA leaf has only the `digitalSignature`
+  key usage ([ADR-0011](docs/adr/0011-mldsa-leaf-keys.md)).
 - The controller does not generate or manage the CA. The operator must issue
   and protect the CA (for example with cert-manager, cfssl or an external PKI).
   The operator also owns RBAC on the CA Secret.

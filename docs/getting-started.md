@@ -11,6 +11,13 @@ see [Configuration](./configuration.md). For day-2 tasks, see
   `PodCertificateRequest` API, which became GA in 1.37. You do not need feature
   gates or runtime configuration. The kube-apiserver serves this group version
   by default.
+- **For ML-DSA keys only: Kubernetes 1.38 with the `PodCertificateMLDSA`
+  feature gate** on kube-apiserver and on the kubelets that run the workloads.
+  The other key types need no gate. Without the gate, kube-apiserver refuses a
+  pod that requests `MLDSA44`, `MLDSA65` or `MLDSA87` at admission. The pod is
+  not created, and the signer does not see a request, so no
+  PodCertificateRequest gets a denial. See
+  [Key types](./configuration.md#key-types).
 - **Helm 3+** and **`kubectl`**.
 - **A signing CA** (certificate and private key). The CA can be self-signed. The
   chart does **not** include a CA. You must supply your own.
@@ -122,7 +129,7 @@ The example below includes both sources. Omit the `clusterTrustBundle` entry if 
     projected:
       sources:
       - podCertificate:
-          keyType: ED25519   # RSA3072, RSA4096, ECDSAP256, ECDSAP384, ECDSAP521, ED25519
+          keyType: ED25519   # RSA3072, RSA4096, ECDSAP256, ECDSAP384, ECDSAP521, ED25519; MLDSA44, MLDSA65, MLDSA87 need 1.38 and the PodCertificateMLDSA gate (see configuration.md "Key types")
           signerName: example.org/signer   # must match the controller
           credentialBundlePath: credentialbundle.pem
       - clusterTrustBundle:

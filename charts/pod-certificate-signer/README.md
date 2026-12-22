@@ -13,6 +13,11 @@ README](../../README.md).
 - Kubernetes **≥ 1.37**. In this version, `PodCertificateRequest` is GA in
   `certificates.k8s.io/v1`, and the API server serves it by default. You do not
   need a feature gate or a runtime config (`kubeVersion: ">= 1.37.0-0"`).
+- For the ML-DSA key types `MLDSA44`, `MLDSA65` and `MLDSA87` only: Kubernetes
+  1.38 with the `PodCertificateMLDSA` feature gate on kube-apiserver and on the
+  kubelets. The chart needs no value for them. Without the gate, kube-apiserver
+  refuses the pod at admission, and the signer does not see a request. See
+  [Key types](../../docs/configuration.md#key-types).
 - A **CA key pair**. You supply your own CA. The chart does **not** include one.
   Create a Secret and refer to it (see [Providing the CA](#providing-the-ca)):
 

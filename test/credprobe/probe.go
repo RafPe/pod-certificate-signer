@@ -18,6 +18,11 @@ package main
 
 import (
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/mldsa"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -89,6 +94,9 @@ func probe(cfg config) report.Report {
 	r.recordLeafFacts(chain)
 
 	if !r.checkKeyMatchesLeaf(key, chain[0]) {
+		return r.report
+	}
+	if !r.checkSignsMessage(key, chain[0]) {
 		return r.report
 	}
 
@@ -261,6 +269,63 @@ func (r *reporter) checkKeyMatchesLeaf(key crypto.Signer, leaf *x509.Certificate
 	}
 	return r.pass(report.CheckBundleKeyMatchesLeaf,
 		"the projected %s private key matches leaf %s", leaf.PublicKeyAlgorithm, fingerprint(leaf))
+}
+
+// signedMessage is what checkSignsMessage signs. Its content does not matter.
+var signedMessage = []byte("credprobe: sign with the projected key, verify with the projected leaf")
+
+// checkSignsMessage proves the workload can use the projected credential the
+// way an application does: sign a message with the private key, and verify the
+// signature with the public key of the leaf. Verification uses the leaf and
+// not the key, so a key the leaf does not certify fails here.
+func (r *reporter) checkSignsMessage(key crypto.Signer, leaf *x509.Certificate) bool {
+	if err := signAndVerify(key, leaf.PublicKey, signedMessage); err != nil {
+		return r.fail(report.CheckBundleSignsMessage,
+			"%s signature with the projected key does not verify against leaf %s: %v",
+			leaf.PublicKeyAlgorithm, fingerprint(leaf), err)
+	}
+	return r.pass(report.CheckBundleSignsMessage,
+		"a %s signature with the projected key verifies against leaf %s", leaf.PublicKeyAlgorithm, fingerprint(leaf))
+}
+
+// signAndVerify signs message with key and verifies the signature with pub,
+// using the signature scheme each key type defines for itself.
+func signAndVerify(key crypto.Signer, pub crypto.PublicKey, message []byte) error {
+	digest := sha256.Sum256(message)
+	switch pub := pub.(type) {
+	case *rsa.PublicKey:
+		signature, err := key.Sign(rand.Reader, digest[:], crypto.SHA256)
+		if err != nil {
+			return fmt.Errorf("sign: %w", err)
+		}
+		return rsa.VerifyPKCS1v15(pub, crypto.SHA256, digest[:], signature)
+	case *ecdsa.PublicKey:
+		signature, err := key.Sign(rand.Reader, digest[:], crypto.SHA256)
+		if err != nil {
+			return fmt.Errorf("sign: %w", err)
+		}
+		if !ecdsa.VerifyASN1(pub, digest[:], signature) {
+			return errors.New("ecdsa: invalid signature")
+		}
+		return nil
+	case ed25519.PublicKey:
+		signature, err := key.Sign(rand.Reader, message, crypto.Hash(0))
+		if err != nil {
+			return fmt.Errorf("sign: %w", err)
+		}
+		if !ed25519.Verify(pub, message, signature) {
+			return errors.New("ed25519: invalid signature")
+		}
+		return nil
+	case *mldsa.PublicKey:
+		signature, err := key.Sign(rand.Reader, message, crypto.Hash(0))
+		if err != nil {
+			return fmt.Errorf("sign: %w", err)
+		}
+		return mldsa.Verify(pub, message, signature, nil)
+	default:
+		return fmt.Errorf("unsupported public key type %T", pub)
+	}
 }
 
 // checkTrustAnchors decodes the projected ClusterTrustBundle and asserts every

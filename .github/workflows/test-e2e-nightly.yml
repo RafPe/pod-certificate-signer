@@ -57,10 +57,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # mldsa is the expected PodCertificateMLDSA gate state. With "on" the
+          # job fails unless the gate is enabled and all three ML-DSA issuance
+          # specs pass. With "off" it fails if the gate is enabled.
           - kubernetes: "1.37.0"
             config: kind/kind-config.yaml
+            mldsa: "off"
           - kubernetes: "1.38.0"
             config: kind/kind-config-mldsa.yaml
+            mldsa: "on"
     runs-on: ubuntu-latest
     # Scheduled and manual runs always go ahead. A pull request runs only when
     # it carries the `run-nightly` label, so labelling a pull request anything
@@ -114,6 +119,7 @@ jobs:
       - name: Running the full e2e suite
         env:
           KIND_CONFIG_E2E: ${{ matrix.config }}
+          E2E_EXPECT_MLDSA: ${{ matrix.mldsa }}
         run: make test-e2e-nightly
 
       # make test-e2e tears the cluster down from an EXIT trap, so this is a

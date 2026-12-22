@@ -47,10 +47,15 @@ Local runs default to 1.37.0. To test 1.38.0 with the `PodCertificateMLDSA`
 feature gate enabled, run the following command.
 
 ```sh
-make test-e2e KIND_CONFIG_E2E=kind/kind-config-mldsa.yaml
+make test-e2e KIND_CONFIG_E2E=kind/kind-config-mldsa.yaml E2E_EXPECT_MLDSA=on
 ```
 
-The same override works with `make test-e2e-nightly`. Use a fresh cluster
+`E2E_EXPECT_MLDSA=on` makes the run fail unless kube-apiserver has the gate
+enabled and all three ML-DSA issuance specs pass. CI sets `on` for 1.38.0 and
+`off` for 1.37.0. Without the variable, the suite detects the gate and skips
+the ML-DSA issuance specs on a cluster without it.
+
+The same overrides work with `make test-e2e-nightly`. Use a fresh cluster
 name with `KIND_CLUSTER_E2E` if a test cluster already exists. The target
 reuses an existing cluster without applying the config and deletes it on exit.
 
