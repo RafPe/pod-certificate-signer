@@ -25,7 +25,7 @@ spec:
   restartPolicy: Never
   containers:
   - name: sleeper
-    image: busybox:1.37
+    image: busybox:1.37.0
     command: ["sleep", "600"]
     securityContext:
       allowPrivilegeEscalation: false
