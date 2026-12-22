@@ -1,9 +1,12 @@
 ---
-status: proposed
-date: 2026-12-18
+status: accepted
+date: 2026-12-22
+decision-makers: RafPe
 ---
 
 # Issue leaf certificates for ML-DSA public keys
+
+Status note: the maintainer accepted the decision on 2026-12-22.
 
 ## Context and Problem Statement
 
@@ -27,7 +30,7 @@ algorithm with the `keyType` of its `podCertificate` projection. The
 `PodCertificateMLDSA` gate is a prerequisite for a new pod projection with an
 ML-DSA key and for the kubelet that generates the key. The signer accepts the
 supported key families in an admitted request and has no separate algorithm
-policy. The proposal adds no signer flag.
+policy. The decision adds no signer flag.
 
 ## Consequences
 
