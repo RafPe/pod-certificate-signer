@@ -926,6 +926,20 @@ on every kubelet that runs ML-DSA workloads, for example
 `--feature-gates=PodCertificateMLDSA=true`. Without the gate, kube-apiserver
 refuses a pod that requests an ML-DSA key, and no request reaches the signer.
 
+Kubernetes 1.37 does not define the ML-DSA key types. Its kube-apiserver
+rejects a pod that requests `MLDSA44`, `MLDSA65` or `MLDSA87`, and no
+PodCertificateRequest reaches the signer. The other key types work as before.
+Kube-apiserver 1.37.0 returns this error:
+
+```text
+spec.volumes[0].projected.sources[0].podCertificate.keyType: Unsupported value: "MLDSA65": supported values: "RSA3072", "RSA4096", "ECDSAP256", "ECDSAP384", "ECDSAP521", "ED25519"
+```
+
+Kube-apiserver 1.37.0 also rejects a Deployment whose pod template requests an
+ML-DSA key. The error shows in the output of `kubectl apply`, with the field
+path `spec.template.spec.volumes[0]...`. The Deployment is not created, so no
+ReplicaSet and no ReplicaSet event exist.
+
 The signer needs no flag or Helm value for ML-DSA. Signer versions before the
 ML-DSA support deny these requests with reason `UnsupportedKeyType`.
 
