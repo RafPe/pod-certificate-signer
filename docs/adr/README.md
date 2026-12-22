@@ -38,6 +38,7 @@ when a change needs an ADR and how a maintainer reviews it.
 | [0009](0009-spiffe-trust-domain.md) | Set the SPIFFE trust domain apart from the cluster FQDN with `--trust-domain` | Accepted | Not released |
 | [0010](0010-x509-svid-leaf-profile.md) | Issue X.509-SVID leaves with the opt-in flag `--x509-svid-profile` | Accepted | Not released |
 | [0011](0011-mldsa-leaf-keys.md) | Issue leaf certificates for ML-DSA public keys | Accepted | Not released |
+| [0012](0012-issuer-chain-from-tls-crt.md) | Return the issuer chain from `tls.crt`, and bound it by validity | Proposed | Not released |
 
 Next: read [CONTRIBUTING.md](../../CONTRIBUTING.md#when-an-adr-is-required) to
 find out when a change needs a new ADR.

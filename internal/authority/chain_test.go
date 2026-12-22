@@ -27,6 +27,12 @@ type chainCA struct {
 // so a test can re-issue a CA certificate under the same key.
 func newChainCA(t *testing.T, commonName string, parent *chainCA, key *ecdsa.PrivateKey) *chainCA {
 	t.Helper()
+	return newChainCAValidFor(t, commonName, parent, key, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
+}
+
+// newChainCAValidFor is newChainCA with the validity period set by the caller.
+func newChainCAValidFor(t *testing.T, commonName string, parent *chainCA, key *ecdsa.PrivateKey, notBefore, notAfter time.Time) *chainCA {
+	t.Helper()
 	if key == nil {
 		var err error
 		key, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -41,8 +47,8 @@ func newChainCA(t *testing.T, commonName string, parent *chainCA, key *ecdsa.Pri
 	template := &x509.Certificate{
 		SerialNumber:          serial,
 		Subject:               pkix.Name{CommonName: commonName},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(24 * time.Hour),
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
 		IsCA:                  true,
 		BasicConstraintsValid: true,
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,

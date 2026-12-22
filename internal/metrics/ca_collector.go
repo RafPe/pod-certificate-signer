@@ -17,7 +17,8 @@ type CAState interface {
 	// ReloadHealth reports the consecutive-failure streak and the time of the
 	// last successful reload.
 	ReloadHealth() (consecutiveFailures int, lastSuccess time.Time)
-	// CertificateNotAfter reports the loaded CA certificate's expiry.
+	// CertificateNotAfter reports the earliest expiry among the loaded CA
+	// certificate and the issuers after it in the CA file.
 	CertificateNotAfter() time.Time
 	// TrustBundleSize reports how many certificates the in-memory trust bundle
 	// holds: the current CA plus the retained previous ones.
@@ -59,7 +60,8 @@ func NewCACollector(ca CAState) prometheus.Collector {
 			nil, nil),
 		expiration: prometheus.NewDesc(
 			prometheus.BuildFQName(Namespace, "", "ca_expiration_timestamp_seconds"),
-			"When the loaded CA certificate expires, as a Unix timestamp. The signer refuses to sign once a requested lifetime "+
+			"When the loaded CA certificate, or an earlier-expiring issuer after it in tls.crt, expires, as a Unix timestamp. "+
+				"The signer refuses to sign once a requested lifetime "+
 				"would run past it, so this minus time() falling below the default certificate duration means the signer is "+
 				"about to be unable to issue anything.",
 			nil, nil),

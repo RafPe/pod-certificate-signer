@@ -1141,12 +1141,24 @@ reloads the chain. It refuses the files in these cases:
 
 - The first certificate in `tls.crt` does not match `tls.key`.
 - A certificate in `tls.crt` is not signed by the certificate after it.
+- A certificate in `tls.crt` has expired, or its `notBefore` is more than 5
+  minutes in the future. This applies to the signing CA, to each issuer and to
+  a root at the end of the file.
 
 At startup the signer then does not start. On a reload it keeps the last good
 CA and chain and records a failed reload. Sign also checks each link of the
 chain that it returns. A broken link fails the request with `SigningFailed` and
-a `failed` audit record. The signer does not check the validity period of the
-issuers after the signing CA.
+a `failed` audit record.
+
+A leaf `notAfter` is never later than the earliest `notAfter` in `tls.crt`.
+That certificate can be the signing CA, an intermediate, or the root. A
+verifier rejects a leaf when any certificate on its path has expired. When the
+requested lifetime ends after that `notAfter`, the signer does not issue a
+shorter certificate. It requeues the request with the `CASignerUnusable`
+reason, the same as for an expiring signing CA. A CA rotation then lets the
+request succeed. The gauge `ca_expiration_timestamp_seconds` reports this
+earliest `notAfter`, so the expiry alert in
+[operations.md](operations.md#metrics) also covers the intermediates.
 
 ### Metrics authentication
 
