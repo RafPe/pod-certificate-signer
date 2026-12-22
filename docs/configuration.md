@@ -917,14 +917,27 @@ type. The signer denies a request with any other key with reason
 `UnsupportedKeyType`, and a request whose stub CSR does not parse with the same
 reason.
 
+The workload selects the algorithm with `keyType`. Kube-apiserver checks the
+key type, the RSA modulus size, the ECDSA curve and the ML-DSA parameter set
+when it admits the pod and the PodCertificateRequest. The signer accepts each
+key family of the table in an admitted request. It has no separate algorithm
+policy and no flag that limits the key types.
+
 ### ML-DSA keys (Kubernetes 1.38)
 
 Kubernetes 1.38 adds the ML-DSA key types behind the `PodCertificateMLDSA`
 feature gate. The gate is beta. It is on by default only when the minimum
-compatibility version of the cluster is 1.38. Enable it on kube-apiserver and
-on every kubelet that runs ML-DSA workloads, for example
-`--feature-gates=PodCertificateMLDSA=true`. Without the gate, kube-apiserver
-refuses a pod that requests an ML-DSA key, and no request reaches the signer.
+compatibility version of the cluster is 1.38. The gate is a prerequisite for a
+new pod that requests an ML-DSA key and for the kubelet that generates the key.
+Enable it on kube-apiserver and on every kubelet that runs ML-DSA workloads,
+for example `--feature-gates=PodCertificateMLDSA=true`. Without the gate,
+kube-apiserver refuses a new pod that requests an ML-DSA key, and kubelet
+creates no request for it.
+
+The gate does not apply to PodCertificateRequest objects. Kube-apiserver 1.38
+admits a PodCertificateRequest with a valid ML-DSA stub CSR also when the gate
+is off. Thus a client that is authorized to create PodCertificateRequests can
+send an ML-DSA request to the signer directly.
 
 Kubernetes 1.37 does not define the ML-DSA key types. Its kube-apiserver
 rejects a pod that requests `MLDSA44`, `MLDSA65` or `MLDSA87`, and no
