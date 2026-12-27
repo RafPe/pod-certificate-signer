@@ -398,7 +398,8 @@ absent(podcertificatesigner_ca_expiration_timestamp_seconds)   # for: 5m
   a rollout the new pod stops at startup, but an old pod still exports the
   series.
 - It does not fire for a replica that is not Ready, if your scrape
-  configuration also scrapes pods that are not Ready.
+  configuration also scrapes pods that are not Ready. Pod discovery
+  (`kubernetes_sd_configs` with `role: pod`) does that.
 - If one Prometheus scrapes more than one signer, add a label matcher for each
   signer, for example `namespace`. Otherwise one running signer hides the
   absence of the others.
@@ -412,7 +413,8 @@ max_over_time(kube_pod_container_status_waiting_reason{namespace="pcs-system", c
 ```
 
 It fires for every startup failure, not only for refused CA files. The log of
-the previous container names the error.
+the previous container names the error. Because of `max_over_time` over 5
+minutes, it stays firing for up to 5 minutes after the pod recovers.
 
 Two facts help when you read these metrics:
 
