@@ -1,0 +1,79 @@
+{{- /*
+The CA check Job runs the signer with --check-ca before `helm upgrade` applies
+the new manifests. A refused CA file fails the Job, and Helm then stops the
+upgrade before the Deployment changes. dig reads the values, so a release
+upgraded with --reuse-values from a chart without them renders no Job.
+*/}}
+{{- $check := dig "preUpgradeCheck" dict .Values.signer.ca }}
+{{- if dig "enabled" false $check }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "pod-certificate-signer.fullname" . }}-ca-check
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pod-certificate-signer.labels" . | nindent 4 }}
+    app.kubernetes.io/component: ca-check
+  annotations:
+    helm.sh/hook: pre-upgrade
+    # Keep a failed Job and its pod until the next upgrade, so its logs stay readable.
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: {{ dig "backoffLimit" 1 $check }}
+  activeDeadlineSeconds: {{ dig "activeDeadlineSeconds" 300 $check }}
+  template:
+    metadata:
+      labels:
+        {{- /* No app.kubernetes.io/name label: the Service, the PodDisruptionBudget and the NetworkPolicy select the controller pods by name and instance. */}}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/managed-by: {{ .Release.Service }}
+        app.kubernetes.io/component: ca-check
+    spec:
+      restartPolicy: Never
+      # The check reads only the CA files and does not contact the Kubernetes API.
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: ca-check
+          command:
+            - /manager
+            - --check-ca
+            {{- include "pod-certificate-signer.validateCA" . }}
+            - --ca-cert-path={{ include "pod-certificate-signer.caCertPath" . }}
+            - --ca-key-path={{ include "pod-certificate-signer.caKeyPath" . }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          image: {{ include "pod-certificate-signer.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with include "pod-certificate-signer.caVolumeMounts" . | trim }}
+          {{- . | nindent 10 }}
+          {{- end }}
+      {{- with include "pod-certificate-signer.caVolumes" . | trim }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

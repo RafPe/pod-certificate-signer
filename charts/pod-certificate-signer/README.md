@@ -84,6 +84,37 @@ only the first certificate. Before you upgrade, follow
 [Intermediate CAs](../../docs/configuration.md#intermediate-cas) gives the
 checks.
 
+### Check the CA before an upgrade
+
+With `signer.ca.preUpgradeCheck.enabled: true`, the chart adds a Helm
+`pre-upgrade` hook. The hook is a Job, `<fullname>-ca-check`, that runs the
+signer image with `--check-ca`. The Job reads the CA files from the same source
+as the Deployment: the Secret volume with only the two keys for `secretRef`,
+or `volumes` and `volumeMounts` for `file`. The signer checks the files with
+its startup code and exits. The Job has no service account token and no RBAC.
+
+When the signer refuses the files, the Job fails. Helm then stops
+`helm upgrade` before it changes the Deployment, and the running controller
+keeps its old CA. Read the reason in the Job log:
+
+```sh
+kubectl logs -n <namespace> job/<fullname>-ca-check
+```
+
+The hook delete policy is `before-hook-creation,hook-succeeded`. Helm deletes a
+Job that succeeds. A failed Job and its pod stay until the next upgrade, so you
+can read the log. `backoffLimit` and `activeDeadlineSeconds` set the retries and
+the maximum run time of the Job. The hook does not run at `helm install`.
+
+The hook is off by default because of Argo CD. Argo CD maps
+`helm.sh/hook: pre-upgrade` to its `PreSync` hook, and it cannot tell a first
+install from an upgrade. Thus the Job also runs at the first sync, when the CA
+Secret can be absent, and a failed `PreSync` hook stops the sync. See
+[Helm hooks in Argo CD](https://argo-cd.readthedocs.io/en/stable/user-guide/helm/#helm-hooks).
+Enable the hook with Argo CD only when the CA Secret exists before the first
+sync. The hook needs an image with the `--check-ca` flag. An older image exits
+on the unknown flag, and the Job then stops every upgrade.
+
 > The `signer.ca` block above replaces the old `signer.ca_cert_path` and
 > `signer.ca_key_path` values. `secretRef` mode replaces the manual
 > `volumes`/`volumeMounts` CA configuration. To keep the old
@@ -114,6 +145,8 @@ checks.
 | `signer.ca.secretRef.name` | Existing Secret with the CA certificate and key. **Required** when `source=secretRef`. | `""` |
 | `signer.ca.secretRef.certKey` / `.keyKey` / `.mountPath` | The Secret keys that the chart projects, and their mount path. | `tls.crt` / `tls.key` / `/app/signer/ca` |
 | `signer.ca.file.certPath` / `.keyPath` | CA paths when `source=file`. You mount the files yourself. | `/app/signer/ca/tls.crt` / `/app/signer/ca/tls.key` |
+| `signer.ca.preUpgradeCheck.enabled` | Run a Helm `pre-upgrade` hook Job that checks the CA files with `--check-ca`. A refused file stops `helm upgrade` before the Deployment changes. Off by default, because Argo CD also runs the hook at the first install. See [Check the CA before an upgrade](#check-the-ca-before-an-upgrade). | `false` |
+| `signer.ca.preUpgradeCheck.backoffLimit` / `.activeDeadlineSeconds` | Retries and maximum run time in seconds of the CA check Job. | `1` / `300` |
 | `signer.max_previous_ca_certs` | Number of previous CAs that the ClusterTrustBundle keeps across rotation. | `2` |
 | `signer.require_ca_history` | Refuse to start when the ClusterTrustBundle of the signer does not exist. When `false`, the controller starts with an empty previous-CA history. Disabled by default, because a first install has no bundle. Enable it after the first install. Then a deleted bundle cannot silently reset the retained history. | `false` |
 | `signer.enable_annotation_interpolation` | Allow `${...}` placeholders in configuration values, mostly in `cn`/`san`/`uris`. The signer compares a resolved value as it compares a literal value; see [Identity constraints](../../docs/configuration.md#what-the-signer-compares). The security gate is `signer.allow_unverified_identities`, not this flag. Set to `false` to deny all values that contain `${...}`. | `true` |
@@ -148,7 +181,7 @@ checks.
 | `podDisruptionBudget.unhealthyPodEvictionPolicy` | Eviction policy. With `AlwaysAllow`, a pod that is not Ready cannot block a node drain. | `AlwaysAllow` |
 | `autoscaling.enabled` | Create a HorizontalPodAutoscaler. Of limited use for a leader-elected controller. | `false` |
 | `autoscaling.minReplicas` / `.maxReplicas` / `.targetCPUUtilizationPercentage` | HPA limits and CPU target. Set `targetMemoryUtilizationPercentage` to add a memory target. | `1` / `100` / `80` |
-| `volumes` / `volumeMounts` | Extra volumes and mounts. Necessary only to mount the CA yourself when `signer.ca.source=file`. `secretRef` mode adds the CA volume for you. | `[]` |
+| `volumes` / `volumeMounts` | Extra volumes and mounts. Necessary only to mount the CA yourself when `signer.ca.source=file`. `secretRef` mode adds the CA volume for you. The CA check Job gets them too. | `[]` |
 | `nodeSelector` / `tolerations` / `affinity` | Standard pod scheduling settings. | `{}` / `[]` / `{}` |
 
 ## Identity constraints (security)
