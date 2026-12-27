@@ -1058,7 +1058,8 @@ directly.
         Check the files of -ca-cert-path and -ca-key-path with the load code
         of the startup, print the result and exit: 0 when the signer accepts
         the files, 1 when it refuses them. Needs no -signer-name, no
-        kubeconfig and no network.
+        kubeconfig and no network. Other flags are parsed but have no
+        effect.
   -cluster-fqdn string        FQDN of the cluster (default "cluster.local").
   -enable-annotation-interpolation
         Allow ${...} placeholders in certificate configuration annotations,

@@ -234,6 +234,13 @@ The controller serves two endpoints (default port `:8081`):
 A replica that fails readiness leaves the Service endpoints. Readiness does
 not release the leader Lease.
 
+To see the result of each check:
+
+1. Forward the probe port of one replica:
+   `kubectl -n pcs-system port-forward deploy/pod-certificate-signer 8081:8081`.
+2. In a second shell, run `curl -s 'http://localhost:8081/readyz?verbose'`.
+3. Check that each check shows `ok`.
+
 ### A refused `tls.crt` is harmless until a restart
 
 A running replica keeps the last good CA when a reload fails. A new process
@@ -270,13 +277,6 @@ follows when nobody corrects the Secret:
 
 While reloads fail, do not restart, drain or roll out the signer. Follow
 **CA failures** in [Troubleshooting](#troubleshooting).
-
-To see the result of each check:
-
-1. Forward the probe port of one replica:
-   `kubectl -n pcs-system port-forward deploy/pod-certificate-signer 8081:8081`.
-2. In a second shell, run `curl -s 'http://localhost:8081/readyz?verbose'`.
-3. Check that each check shows `ok`.
 
 ## ClusterTrustBundle publication
 
@@ -501,7 +501,8 @@ does not finish.
    runs the same check as a `pre-upgrade` hook Job with the new image. When the
    check refuses the files, `helm upgrade` fails before it changes the
    Deployment, and the 3.2.1 pods continue to sign. Read the reason with
-   `kubectl -n pcs-system logs job/pod-certificate-signer-ca-check`. The hook
+   `kubectl -n pcs-system logs job/pod-certificate-signer-ca-check`. When the
+   container did not start, read the pod events instead. The hook
    is off by default, because Argo CD also runs it at the first install, when
    the CA Secret can be absent. See
    [Check the CA before an upgrade](../charts/pod-certificate-signer/README.md#check-the-ca-before-an-upgrade).

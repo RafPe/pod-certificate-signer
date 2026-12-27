@@ -113,14 +113,14 @@ type checkCase struct {
 	certPath string
 	keyPath  string
 	key      checkFixture
-	// wantLines is the exact stdout on acceptance; empty on refusal.
+	// wantLines is the exact stdout on acceptance. It is empty on refusal.
 	wantLines []string
-	// wantErr is a part of the refusal text; empty on acceptance.
+	// wantErr is a part of the refusal text. It is empty on acceptance.
 	wantErr string
 }
 
 // checkCases builds the fixtures shared by the --check-ca tests. now is the
-// time the check is told it is; validity periods are relative to it, because
+// time the check is told it is. Validity periods are relative to it, because
 // load checks them against the real clock.
 func checkCases(t *testing.T, now time.Time) []checkCase {
 	t.Helper()
@@ -132,6 +132,11 @@ func checkCases(t *testing.T, now time.Time) []checkCase {
 	issuing := newCheckCA(t, "issuing.example.org", intermediate, validFrom, now.Add(240*time.Hour))
 	good := newCheckFixture(t, issuing.key, issuing.cert, intermediate.cert, root.cert)
 	goodCert, goodKey := good.write(t)
+
+	shortIntermediate := newCheckCA(t, "short-intermediate.example.org", root, validFrom, now.Add(100*time.Hour))
+	underShort := newCheckCA(t, "issuing.example.org", shortIntermediate, validFrom, now.Add(240*time.Hour))
+	short := newCheckFixture(t, underShort.key, underShort.cert, shortIntermediate.cert, root.cert)
+	shortCert, shortKey := short.write(t)
 
 	single := newCheckCA(t, "single.example.org", nil, validFrom, now.Add(48*time.Hour))
 	singleFixture := newCheckFixture(t, single.key, single.cert)
@@ -166,6 +171,16 @@ func checkCases(t *testing.T, now time.Time) []checkCase {
 				fmt.Sprintf(`certificate 2: subject="CN=intermediate.example.org" notAfter=%s`, format(intermediate.cert.NotAfter)),
 				fmt.Sprintf(`certificate 3: subject="CN=root.example.org" notAfter=%s`, format(root.cert.NotAfter)),
 				fmt.Sprintf("earliest expiry: %s (certificate 1), remaining 240h0m0s", format(issuing.cert.NotAfter)),
+				"result: the signer accepts the CA files",
+			},
+		},
+		{
+			name: "intermediate expires first", certPath: shortCert, keyPath: shortKey, key: short,
+			wantLines: []string{
+				fmt.Sprintf(`certificate 1 (signing CA): subject="CN=issuing.example.org" notAfter=%s`, format(underShort.cert.NotAfter)),
+				fmt.Sprintf(`certificate 2: subject="CN=short-intermediate.example.org" notAfter=%s`, format(shortIntermediate.cert.NotAfter)),
+				fmt.Sprintf(`certificate 3: subject="CN=root.example.org" notAfter=%s`, format(root.cert.NotAfter)),
+				fmt.Sprintf("earliest expiry: %s (certificate 2), remaining 100h0m0s", format(shortIntermediate.cert.NotAfter)),
 				"result: the signer accepts the CA files",
 			},
 		},

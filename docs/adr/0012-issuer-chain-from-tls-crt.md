@@ -109,9 +109,10 @@ The decision also adds two ways to find a refused file before a rollout:
   last good CA on a reload. It reloads after each file event and every 60
   seconds. When a replica has 3 consecutive failed attempts and its first
   failure is at least 10 minutes old, its `/readyz` fails. Each replica
-  counts its own attempts, and each replica reads the same file. The chart's PodDisruptionBudget has
-  `unhealthyPodEvictionPolicy: AlwaysAllow`, and a pod that is not Ready does
-  not count as healthy. Thus a node drain can then evict every replica. Each
+  counts its own attempts, and each replica reads the same file. The chart's
+  PodDisruptionBudget has `unhealthyPodEvictionPolicy: AlwaysAllow`, and a pod
+  that is not Ready does not count as healthy. Thus a node drain can then
+  evict every replica. Each
   new pod reads the refused file and stops at startup. With no running pod,
   the `podcertificatesigner_ca_*` series disappear, and the threshold alerts
   in the operations guide return no data. The guide adds an `absent()` alert

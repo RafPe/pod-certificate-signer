@@ -163,7 +163,7 @@ func registerFlags(fs *flag.FlagSet) *flags {
 	fs.BoolVar(&f.checkCA, "check-ca", false,
 		"Check the files of --ca-cert-path and --ca-key-path with the load code of the startup, print the result and "+
 			"exit: 0 when the signer accepts the files, 1 when it refuses them. Needs no --signer-name, no kubeconfig "+
-			"and no network, and ignores all other flags.")
+			"and no network. Other flags are parsed but have no effect.")
 	fs.StringVar(&f.certOpts.ClusterFQDN, "cluster-fqdn", podcertificate.DefaultClusterFQDN, "The FQDN of the cluster.")
 	fs.Func("trust-domain",
 		"The SPIFFE trust domain of the two SPIFFE IDs in the verified identity set: "+
