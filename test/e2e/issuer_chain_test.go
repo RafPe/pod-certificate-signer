@@ -371,13 +371,16 @@ func defineIssuerChainTests() {
 				failedBefore = scrapeMetricValue(g, signingFailedSeries)
 			}, caPropagationTimeout, metricsScrapePollInterval).Should(Succeed())
 
-			By("verifying that the request fails with SigningFailed and is not signed again")
+			// The counter counts stored outcomes, not signatures. A stale read can
+			// sign a second time without a second stored failure. The controller
+			// test TestOversizeChainSignsAgainOnStaleRead counts the signatures.
+			By("verifying that the request fails with SigningFailed and one failure is stored")
 			pod := createCertTestPod(certTestPod{name: "pcs-issuer-chain-oversize", keyType: "ECDSAP256"})
 			failure := expectFailed(pod, "SigningFailed")
 			Expect(failure.Message).To(ContainSubstring("more than the 102400 bytes that status.certificateChain allows"))
 			Consistently(func(g Gomega) {
 				g.Expect(scrapeMetricValue(g, signingFailedSeries)).To(BeNumerically("==", failedBefore+1),
-					"the oversize request must fail exactly once")
+					"the oversize request must store exactly one failure")
 			}, 30*time.Second, metricsScrapePollInterval).Should(Succeed())
 
 			By("restoring the unpadded intermediate")
