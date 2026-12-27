@@ -16,8 +16,9 @@ import (
 // configuration it was issued from and its validity bounds. It is built once
 // by the authority and read by the reconciler; nothing mutates it afterwards.
 type Certificate struct {
-	// CertificateChain is the PEM-encoded chain: the issued certificate
-	// followed by the CA certificate that signed it.
+	// CertificateChain is the PEM-encoded chain: the issued certificate, the
+	// CA certificate that signed it and then the issuers of that CA from the
+	// CA file, without a self-signed root.
 	CertificateChain string
 	// Leaf is the issued certificate, parsed from the DER that heads
 	// CertificateChain.

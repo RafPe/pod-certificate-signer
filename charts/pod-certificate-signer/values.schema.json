@@ -2,6 +2,33 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "properties": {
+    "signer": {
+      "type": "object",
+      "properties": {
+        "ca": {
+          "type": "object",
+          "properties": {
+            "preUpgradeCheck": {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "backoffLimit": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "activeDeadlineSeconds": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "additionalProperties": false
+            }
+          }
+        }
+      }
+    },
     "audit": {
       "type": "object",
       "properties": {

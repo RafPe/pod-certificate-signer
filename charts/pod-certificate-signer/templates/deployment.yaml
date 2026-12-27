@@ -105,11 +105,7 @@ spec:
           securityContext:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          {{- if hasPrefix "sha256:" .Values.image.tag }}
-          image: "{{ .Values.image.repository }}@{{ .Values.image.tag }}"
-          {{- else }}
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
-          {{- end }}
+          image: {{ include "pod-certificate-signer.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           ports:
             {{- if .Values.metrics.enable_scraping }}
@@ -132,34 +128,11 @@ spec:
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          {{- if or (eq .Values.signer.ca.source "secretRef") .Values.volumeMounts }}
-          volumeMounts:
-            {{- if eq .Values.signer.ca.source "secretRef" }}
-            - name: signing-ca
-              mountPath: {{ .Values.signer.ca.secretRef.mountPath }}
-              readOnly: true
-            {{- end }}
-            {{- with .Values.volumeMounts }}
-            {{- toYaml . | nindent 12 }}
-            {{- end }}
+          {{- with include "pod-certificate-signer.caVolumeMounts" . | trim }}
+          {{- . | nindent 10 }}
           {{- end }}
-      {{- if or (eq .Values.signer.ca.source "secretRef") .Values.volumes }}
-      volumes:
-        {{- if eq .Values.signer.ca.source "secretRef" }}
-        - name: signing-ca
-          secret:
-            secretName: {{ .Values.signer.ca.secretRef.name }}
-            optional: false
-            # Project only the CA cert and key, never any other secret keys.
-            items:
-              - key: {{ .Values.signer.ca.secretRef.certKey }}
-                path: {{ .Values.signer.ca.secretRef.certKey }}
-              - key: {{ .Values.signer.ca.secretRef.keyKey }}
-                path: {{ .Values.signer.ca.secretRef.keyKey }}
-        {{- end }}
-        {{- with .Values.volumes }}
-        {{- toYaml . | nindent 8 }}
-        {{- end }}
+      {{- with include "pod-certificate-signer.caVolumes" . | trim }}
+      {{- . | nindent 6 }}
       {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

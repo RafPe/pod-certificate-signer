@@ -132,6 +132,7 @@ type flags struct {
 	trustDomainSet bool
 	auditEnabled   bool
 	audit          audit.Options
+	checkCA        bool
 }
 
 // commaList is a flag.Value for a comma-separated list. Each use replaces the
@@ -159,6 +160,10 @@ func registerFlags(fs *flag.FlagSet) *flags {
 	fs.StringVar(&f.signerName, "signer-name", "", "Only sign PodCertificateRequests with this .spec.signerName. Required.")
 	fs.StringVar(&f.caCertPath, "ca-cert-path", "", "CA certificate file.")
 	fs.StringVar(&f.caKeyPath, "ca-key-path", "", "CA private key file.")
+	fs.BoolVar(&f.checkCA, "check-ca", false,
+		"Check the files of --ca-cert-path and --ca-key-path with the load code of the startup, print the result and "+
+			"exit: 0 when the signer accepts the files, 1 when it refuses them. Needs no --signer-name, no kubeconfig "+
+			"and no network. Other flags are parsed but have no effect.")
 	fs.StringVar(&f.certOpts.ClusterFQDN, "cluster-fqdn", podcertificate.DefaultClusterFQDN, "The FQDN of the cluster.")
 	fs.Func("trust-domain",
 		"The SPIFFE trust domain of the two SPIFFE IDs in the verified identity set: "+
@@ -260,12 +265,51 @@ func main() {
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 
+	if f.checkCA {
+		os.Exit(runCheckCA(f.caCertPath, f.caKeyPath, time.Now(), os.Stdout, os.Stderr))
+	}
+
 	// run returns only once the manager has stopped (or failed to start), and
 	// the process exits straight after: ADR-0006 relies on that.
 	if err := run(ctrl.SetupSignalHandler(), fs, f); err != nil {
 		setupLog.Error(err, "controller manager exited with an error")
 		os.Exit(1)
 	}
+}
+
+// runCheckCA loads the CA files with authority.New, as the startup does, and
+// writes the verdict: the certificates and the earliest expiry on stdout when
+// the signer accepts the files, the load error on stderr when it refuses them.
+// It returns the process exit code.
+func runCheckCA(certPath, keyPath string, now time.Time, stdout, stderr io.Writer) int {
+	ca, err := authority.New(certPath, keyPath)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "result: the signer refuses the CA files: %v\n", err)
+		return 1
+	}
+
+	expiry := ca.CertificateNotAfter()
+	earliest := 0
+	for i, cert := range ca.Certificates() {
+		label := fmt.Sprintf("certificate %d", i+1)
+		if i == 0 {
+			label += " (signing CA)"
+		}
+		_, _ = fmt.Fprintf(stdout, "%s: subject=\"%s\" notAfter=%s\n", label, cert.Subject, cert.NotAfter.UTC().Format(time.RFC3339))
+		if earliest == 0 && cert.NotAfter.Equal(expiry) {
+			earliest = i + 1
+		}
+	}
+
+	remaining := expiry.Sub(now)
+	_, _ = fmt.Fprintf(stdout, "earliest expiry: %s (certificate %d), remaining %s\n",
+		expiry.UTC().Format(time.RFC3339), earliest, remaining.Round(time.Minute))
+	if remaining < podcertificate.DefaultDuration {
+		_, _ = fmt.Fprintf(stdout, "warning: the earliest expiry is less than %s away, the default certificate lifetime of a pod\n",
+			podcertificate.DefaultDuration)
+	}
+	_, _ = fmt.Fprintln(stdout, "result: the signer accepts the CA files")
+	return 0
 }
 
 // run wires the signer and runs the controller manager until ctx is canceled.

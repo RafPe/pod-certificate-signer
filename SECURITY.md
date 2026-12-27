@@ -80,10 +80,18 @@ design. The signer must validate it.
 - The controller validates the CA on each load. The certificate must have
   `isCA` set with valid basic constraints, and it must carry `keyCertSign`. It
   must not be expired. Its `notBefore` must not be more than 5 minutes in the
-  future.
+  future. The certificates after it in the file are its issuer chain. Each one
+  must be the issuer of the certificate before it, by name and signature, and
+  must pass the same validity check. The controller refuses repeated
+  certificates, certificates after a self-signed root and damaged PEM blocks.
+  It does not check path length, name constraints or policies. See
+  [Intermediate CAs](docs/configuration.md#intermediate-cas).
 - The signer does not sign a certificate whose requested lifetime goes past the
-  CA's `notAfter`. It requeues the request and emits a `CASignerUnusable`
-  warning event on it.
+  earliest `notAfter` in the CA file: the CA, an issuer or a root. It requeues
+  the request and emits a `CASignerUnusable` warning event on it.
+- The issued chain holds the leaf, the CA and its issuers, without a
+  self-signed root. The ClusterTrustBundle holds the current and previous
+  signing CAs only. A workload that trusts it trusts the signing CA directly.
 - **Rotation** is a hot reload. Update the Secret, and a file watcher on every
   replica reloads the key pair without a restart. The watcher also reloads the
   CA every 60 seconds, so a missed file event does not stop a rotation.

@@ -1,11 +1,16 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
@@ -13,6 +18,9 @@ import (
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 
 	"github.com/rafpe/kubernetes-podcertificate-signer/internal/audit"
@@ -55,9 +63,15 @@ func helmCommand(t *testing.T, args ...string) *exec.Cmd {
 // render to fail.
 func renderChartResult(t *testing.T, values ...string) (string, error) {
 	t.Helper()
+	return renderReleaseResult(t, "test", values...)
+}
+
+// renderReleaseResult is renderChartResult with the given release name.
+func renderReleaseResult(t *testing.T, release string, values ...string) (string, error) {
+	t.Helper()
 	args := make([]string, 0, 11+2*len(values))
 	args = append(args,
-		"template", "test", chartDir(t),
+		"template", release, chartDir(t),
 		"--namespace", "pcs-system",
 		"--kube-version", "1.37.0",
 		// A CA source is required (the chart fails fast otherwise).
@@ -822,4 +836,362 @@ func TestChartX509SVIDProfileConflictsWithUnverified(t *testing.T) {
 	}
 	out := renderChart(t, "string:"+profileKey+"=false", allowKey+"=true")
 	checkProfileFlag(t, out, false)
+}
+
+const caCheckKey = "signer.ca.preUpgradeCheck"
+
+// renderedObjects decodes the rendered chart and returns the Deployment and
+// the CA check Job. job is nil when the chart renders no Job.
+func renderedObjects(t *testing.T, out string) (*appsv1.Deployment, *batchv1.Job) {
+	t.Helper()
+	var deployment *appsv1.Deployment
+	var job *batchv1.Job
+	dec := utilyaml.NewYAMLOrJSONDecoder(strings.NewReader(out), 4096)
+	for {
+		var raw map[string]any
+		if err := dec.Decode(&raw); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			t.Fatalf("decode rendered chart: %v", err)
+		}
+		data, err := json.Marshal(raw)
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		switch raw["kind"] {
+		case "Deployment":
+			deployment = &appsv1.Deployment{}
+			if err := json.Unmarshal(data, deployment); err != nil {
+				t.Fatalf("decode Deployment: %v", err)
+			}
+		case "Job":
+			if job != nil {
+				t.Fatal("the chart renders more than one Job")
+			}
+			job = &batchv1.Job{}
+			if err := json.Unmarshal(data, job); err != nil {
+				t.Fatalf("decode Job: %v", err)
+			}
+		}
+	}
+	if deployment == nil {
+		t.Fatal("no Deployment in the rendered chart")
+	}
+	return deployment, job
+}
+
+// The CA check hook is off by default: Argo CD runs a pre-upgrade hook also at
+// the first install, when the CA Secret can be absent.
+func TestCACheckJobOffByDefault(t *testing.T) {
+	out := renderChart(t)
+	if _, job := renderedObjects(t, out); job != nil {
+		t.Fatalf("default render has the CA check Job %q", job.Name)
+	}
+	if strings.Contains(out, "--check-ca") {
+		t.Fatalf("default render carries --check-ca:\n%s", out)
+	}
+}
+
+// wantCACheckJobName returns the CA check Job name that the chart gives to the
+// full name fullname: "<fullname>-ca-check" up to 54 characters, otherwise
+// the first 45 characters, the first 8 hex digits of the SHA-256 hash of the
+// full name and "-ca-check".
+func wantCACheckJobName(fullname string) string {
+	if len(fullname) <= 54 {
+		return fullname + "-ca-check"
+	}
+	sum := sha256.Sum256([]byte(fullname))
+	return strings.TrimSuffix(fullname[:45], "-") + "-" + hex.EncodeToString(sum[:])[:8] + "-ca-check"
+}
+
+// checkCACheckJob checks the parts of the CA check Job that do not depend on
+// the CA source: the hook annotations, the Job limits, the arguments, and the
+// pod settings that it copies from the Deployment.
+func checkCACheckJob(t *testing.T, d *appsv1.Deployment, job *batchv1.Job, backoff, deadline int64) {
+	t.Helper()
+	if job == nil {
+		t.Fatal("the chart renders no CA check Job")
+	}
+	if want := wantCACheckJobName(d.Name); job.Name != want {
+		t.Errorf("Job name = %q, want %q", job.Name, want)
+	}
+	if job.Namespace != d.Namespace {
+		t.Errorf("Job namespace = %q, want %q", job.Namespace, d.Namespace)
+	}
+	wantAnnotations := map[string]string{
+		"helm.sh/hook":               "pre-upgrade",
+		"helm.sh/hook-delete-policy": "before-hook-creation,hook-succeeded",
+	}
+	for k, v := range wantAnnotations {
+		if got := job.Annotations[k]; got != v {
+			t.Errorf("Job annotation %s = %q, want %q", k, got, v)
+		}
+	}
+	if got := job.Spec.BackoffLimit; got == nil || int64(*got) != backoff {
+		t.Errorf("backoffLimit is not %d", backoff)
+	}
+	if got := job.Spec.ActiveDeadlineSeconds; got == nil || *got != deadline {
+		t.Errorf("activeDeadlineSeconds is not %d", deadline)
+	}
+
+	pod, dpod := job.Spec.Template.Spec, d.Spec.Template.Spec
+	if pod.RestartPolicy != corev1.RestartPolicyNever {
+		t.Errorf("restartPolicy = %q, want Never", pod.RestartPolicy)
+	}
+	if got := pod.AutomountServiceAccountToken; got == nil || *got {
+		t.Error("automountServiceAccountToken is not false")
+	}
+	if pod.ServiceAccountName != "" {
+		t.Errorf("serviceAccountName = %q, want none", pod.ServiceAccountName)
+	}
+	// The Service, the PodDisruptionBudget and the NetworkPolicy select the
+	// controller pods. They must not select the Job pod.
+	selector := d.Spec.Selector.MatchLabels
+	matches := true
+	for k, v := range selector {
+		if job.Spec.Template.Labels[k] != v {
+			matches = false
+		}
+	}
+	if matches {
+		t.Errorf("Job pod labels %v match the controller selector %v", job.Spec.Template.Labels, selector)
+	}
+	if len(pod.Containers) != 1 {
+		t.Fatalf("Job has %d containers, want 1", len(pod.Containers))
+	}
+	c, dc := pod.Containers[0], dpod.Containers[0]
+	wantCommand := []string{"/manager", "--check-ca"}
+	for _, arg := range dc.Command {
+		if strings.HasPrefix(arg, "--ca-cert-path=") || strings.HasPrefix(arg, "--ca-key-path=") {
+			wantCommand = append(wantCommand, arg)
+		}
+	}
+	if !slices.Equal(c.Command, wantCommand) {
+		t.Errorf("Job command = %q, want %q", c.Command, wantCommand)
+	}
+	same := []struct {
+		name      string
+		got, want any
+	}{
+		{"pod securityContext", pod.SecurityContext, dpod.SecurityContext},
+		{"container securityContext", c.SecurityContext, dc.SecurityContext},
+		{"image", c.Image, dc.Image},
+		{"imagePullPolicy", c.ImagePullPolicy, dc.ImagePullPolicy},
+		{"resources", c.Resources, dc.Resources},
+		{"imagePullSecrets", pod.ImagePullSecrets, dpod.ImagePullSecrets},
+		{"nodeSelector", pod.NodeSelector, dpod.NodeSelector},
+		{"tolerations", pod.Tolerations, dpod.Tolerations},
+		{"volumes", pod.Volumes, dpod.Volumes},
+		{"volumeMounts", c.VolumeMounts, dc.VolumeMounts},
+	}
+	for _, s := range same {
+		if !reflect.DeepEqual(s.got, s.want) {
+			t.Errorf("Job %s = %+v, want the Deployment value %+v", s.name, s.got, s.want)
+		}
+	}
+	var wantAffinity *corev1.Affinity
+	if dpod.Affinity != nil && dpod.Affinity.NodeAffinity != nil {
+		wantAffinity = &corev1.Affinity{NodeAffinity: dpod.Affinity.NodeAffinity}
+	}
+	if !reflect.DeepEqual(pod.Affinity, wantAffinity) {
+		t.Errorf("Job affinity = %+v, want only the node affinity of the Deployment %+v", pod.Affinity, wantAffinity)
+	}
+	if pod.SecurityContext == nil || c.SecurityContext == nil {
+		t.Errorf("Job has no security context: pod %v, container %v", pod.SecurityContext, c.SecurityContext)
+	}
+}
+
+// With source=secretRef, the Job mounts the Secret volume of the Deployment
+// read-only, with only the CA certificate and key.
+func TestCACheckJobSecretRef(t *testing.T) {
+	out := renderChart(t,
+		caCheckKey+".enabled=true",
+		caCheckKey+".backoffLimit=3",
+		caCheckKey+".activeDeadlineSeconds=120",
+		"signer.ca.secretRef.certKey=ca.crt",
+		"signer.ca.secretRef.keyKey=ca.key",
+		"image.tag=sha256:0123456789abcdef",
+		"imagePullSecrets[0].name=regcred",
+		"nodeSelector.disktype=ssd",
+		"tolerations[0].key=dedicated",
+		"tolerations[0].operator=Exists",
+		"affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].key=zone",
+		"affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].operator=Exists",
+	)
+	d, job := renderedObjects(t, out)
+	checkCACheckJob(t, d, job, 3, 120)
+
+	pod := job.Spec.Template.Spec
+	c := pod.Containers[0]
+	for _, want := range []string{"--ca-cert-path=/app/signer/ca/ca.crt", "--ca-key-path=/app/signer/ca/ca.key"} {
+		if !slices.Contains(c.Command, want) {
+			t.Errorf("Job command %q does not carry %s", c.Command, want)
+		}
+	}
+	if c.Image != "ghcr.io/rafpe/pod-certificate-signer@sha256:0123456789abcdef" {
+		t.Errorf("Job image = %q, want the digest reference", c.Image)
+	}
+	if len(pod.ImagePullSecrets) != 1 || pod.NodeSelector["disktype"] != "ssd" || len(pod.Tolerations) != 1 || pod.Affinity == nil {
+		t.Errorf("Job scheduling settings not copied: pull secrets %v, nodeSelector %v, tolerations %v, affinity %v",
+			pod.ImagePullSecrets, pod.NodeSelector, pod.Tolerations, pod.Affinity)
+	}
+	if len(pod.Volumes) != 1 || pod.Volumes[0].Secret == nil {
+		t.Fatalf("Job volumes = %+v, want one Secret volume", pod.Volumes)
+	}
+	secret := pod.Volumes[0].Secret
+	if secret.SecretName != "test-ca" {
+		t.Errorf("Secret volume name = %q, want test-ca", secret.SecretName)
+	}
+	if secret.Optional == nil || *secret.Optional {
+		t.Error("Secret volume optional is not false")
+	}
+	wantItems := []corev1.KeyToPath{{Key: "ca.crt", Path: "ca.crt"}, {Key: "ca.key", Path: "ca.key"}}
+	if !reflect.DeepEqual(secret.Items, wantItems) {
+		t.Errorf("Secret volume items = %+v, want only %+v", secret.Items, wantItems)
+	}
+	if len(c.VolumeMounts) != 1 || !c.VolumeMounts[0].ReadOnly || c.VolumeMounts[0].MountPath != "/app/signer/ca" {
+		t.Errorf("Job volumeMounts = %+v, want one read-only mount at /app/signer/ca", c.VolumeMounts)
+	}
+}
+
+// With source=file, the Job uses the volumes and volumeMounts values, as the
+// Deployment does, and the configured paths.
+func TestCACheckJobFile(t *testing.T) {
+	out := renderChart(t,
+		caCheckKey+".enabled=true",
+		"signer.ca.source=file",
+		"signer.ca.file.certPath=/ca/cert.pem",
+		"signer.ca.file.keyPath=/ca/key.pem",
+		"volumes[0].name=ca",
+		"volumes[0].csi.driver=secrets-store.csi.k8s.io",
+		"volumeMounts[0].name=ca",
+		"volumeMounts[0].mountPath=/ca",
+		"volumeMounts[0].readOnly=true",
+	)
+	d, job := renderedObjects(t, out)
+	checkCACheckJob(t, d, job, 1, 240)
+
+	pod := job.Spec.Template.Spec
+	c := pod.Containers[0]
+	want := []string{"/manager", "--check-ca", "--ca-cert-path=/ca/cert.pem", "--ca-key-path=/ca/key.pem"}
+	if !slices.Equal(c.Command, want) {
+		t.Errorf("Job command = %q, want %q", c.Command, want)
+	}
+	if len(pod.Volumes) != 1 || pod.Volumes[0].Name != "ca" || pod.Volumes[0].CSI == nil {
+		t.Errorf("Job volumes = %+v, want the volumes value", pod.Volumes)
+	}
+	if len(c.VolumeMounts) != 1 || c.VolumeMounts[0].Name != "ca" || c.VolumeMounts[0].MountPath != "/ca" {
+		t.Errorf("Job volumeMounts = %+v, want the volumeMounts value", c.VolumeMounts)
+	}
+}
+
+// The schema refuses a wrong type, a value under the minimum and an unknown
+// key of the CA check values.
+func TestCACheckValuesSchemaRejectsInvalidValues(t *testing.T) {
+	cases := []struct {
+		value string
+		key   string
+	}{
+		{"string:" + caCheckKey + ".enabled=true", "enabled"},
+		{"string:" + caCheckKey + ".backoffLimit=1", "backoffLimit"},
+		{caCheckKey + ".backoffLimit=-1", "backoffLimit"},
+		{caCheckKey + ".activeDeadlineSeconds=0", "activeDeadlineSeconds"},
+		{caCheckKey + ".activeDeadlineSeconds=1.5", "activeDeadlineSeconds"},
+		{caCheckKey + ".enable=true", "enable"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.value, func(t *testing.T) {
+			out, err := renderChartResult(t, tc.value)
+			if err == nil {
+				t.Fatalf("helm template --set %s succeeded, want a schema error:\n%s", tc.value, out)
+			}
+			if !strings.Contains(out, "schema") || !strings.Contains(out, tc.key) {
+				t.Errorf("helm template --set %s failed with %q, want a schema error that names %s", tc.value, out, tc.key)
+			}
+		})
+	}
+}
+
+// The Job pod gets the pod annotations, the pod labels and only the node
+// affinity of the Deployment. A pod anti-affinity against the controller pods
+// could leave no node for it. Its name stays within 63 characters, because it
+// becomes the job-name pod label.
+func TestCACheckJobPodMetadataAffinityAndName(t *testing.T) {
+	longName := strings.Repeat("a", 63)
+	out := renderChart(t,
+		caCheckKey+".enabled=true",
+		"fullnameOverride="+longName,
+		"podAnnotations.example\\.org/injector=off",
+		"podLabels.team=pki",
+		"affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].key=zone",
+		"affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].operator=Exists",
+		"affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution[0].topologyKey=kubernetes.io/hostname",
+		"affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution[0].labelSelector.matchLabels."+
+			"app\\.kubernetes\\.io/name=pod-certificate-signer",
+	)
+	d, job := renderedObjects(t, out)
+	checkCACheckJob(t, d, job, 1, 240)
+
+	if len(job.Name) > 63 {
+		t.Errorf("Job name %q has %d characters, more than 63", job.Name, len(job.Name))
+	}
+	meta := job.Spec.Template.ObjectMeta
+	if got := meta.Annotations["example.org/injector"]; got != "off" {
+		t.Errorf("Job pod annotation example.org/injector = %q, want off", got)
+	}
+	if got := meta.Labels["team"]; got != "pki" {
+		t.Errorf("Job pod label team = %q, want pki", got)
+	}
+	if _, ok := meta.Labels["app.kubernetes.io/name"]; ok {
+		t.Error("Job pod has the app.kubernetes.io/name label, so the controller selectors match it")
+	}
+	affinity := job.Spec.Template.Spec.Affinity
+	if affinity == nil || affinity.NodeAffinity == nil || affinity.PodAntiAffinity != nil {
+		t.Errorf("Job affinity = %+v, want only the node affinity", affinity)
+	}
+}
+
+// Two releases in one namespace whose full names share the first 54
+// characters get different CA check Job names. Otherwise the
+// before-hook-creation policy of one release deletes the Job of the other.
+// Each name is a DNS-1123 label of at most 63 characters, because it becomes
+// the job-name pod label.
+func TestCACheckJobNameUniquePerRelease(t *testing.T) {
+	releases := []string{
+		"production-region-eu-platform-service-mesh-signer",
+		"production-region-eu-platform-service-mesh-signer-pod",
+	}
+	names := make([]string, 0, len(releases))
+	for _, release := range releases {
+		out, err := renderReleaseResult(t, release, caCheckKey+".enabled=true")
+		if err != nil {
+			t.Fatalf("helm template %s failed: %v\n%s", release, err, out)
+		}
+		d, job := renderedObjects(t, out)
+		checkCACheckJob(t, d, job, 1, 240)
+		if len(job.Name) > 63 {
+			t.Errorf("release %s: Job name %q has %d characters, more than 63", release, job.Name, len(job.Name))
+		}
+		if errs := validation.IsDNS1123Label(job.Name); len(errs) > 0 {
+			t.Errorf("release %s: Job name %q is not a DNS-1123 label: %v", release, job.Name, errs)
+		}
+		names = append(names, job.Name)
+	}
+	if names[0] == names[1] {
+		t.Errorf("releases %q and %q render the same Job name %q", releases[0], releases[1], names[0])
+	}
+}
+
+// A full name of up to 54 characters gives the Job name "<fullname>-ca-check"
+// without a hash.
+func TestCACheckJobNameShortFullname(t *testing.T) {
+	out := renderChart(t, caCheckKey+".enabled=true")
+	_, job := renderedObjects(t, out)
+	if job == nil {
+		t.Fatal("the chart renders no CA check Job")
+	}
+	if want := "test-pod-certificate-signer-ca-check"; job.Name != want {
+		t.Errorf("Job name = %q, want %q", job.Name, want)
+	}
 }

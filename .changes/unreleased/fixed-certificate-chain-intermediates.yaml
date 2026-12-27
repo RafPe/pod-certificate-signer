@@ -1,0 +1,2 @@
+kind: Fixed
+body: 'The issued `certificateChain` now holds the leaf, the signing CA and the issuers of the signing CA from `tls.crt`, without a self-signed root, so a verifier that trusts only the root of a three-level hierarchy can build the path (see "Intermediate CAs" in docs/configuration.md).'

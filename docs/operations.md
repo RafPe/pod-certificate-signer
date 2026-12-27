@@ -225,8 +225,10 @@ The controller serves two endpoints (default port `:8081`):
     watcher stops. It also fails when CA reloads fail persistently: **3**
     consecutive failed attempts, with the first failure at least **10
     minutes** ago. Both conditions must be true. A shorter failure keeps the
-    replica ready, because the replica keeps the last good CA and signing
-    continues.
+    replica ready, because the replica keeps the last good CA. A ready
+    replica does not show that the signer can issue every request. The
+    signer refuses a request whose lifetime ends after the earliest
+    `notAfter` of the last good CA.
   - **`clustertrustbundle`**: the check fails when the last publish failed
     after all retries. Only the leader publishes, so only the leader can fail
     this check. The next successful publish clears it.
@@ -240,6 +242,66 @@ To see the result of each check:
    `kubectl -n pcs-system port-forward deploy/pod-certificate-signer 8081:8081`.
 2. In a second shell, run `curl -s 'http://localhost:8081/readyz?verbose'`.
 3. Check that each check shows `ok`.
+
+### A refused `tls.crt` keeps the last good CA until a restart
+
+A running replica keeps the last good CA when a reload fails. A new process
+reads the files at startup and has no last good CA. Thus a refused `tls.crt`
+or `tls.key` stops every replica at its next restart. Issuance can also stop
+before a restart. The last good CA does not change while reloads fail, so its
+earliest `notAfter` comes closer. This sequence follows when nobody corrects
+the Secret:
+
+1. **The running replicas continue to sign.** Each replica reloads the CA
+   after a file event and every 60 seconds. A failed reload keeps the last
+   good CA. The leader continues to sign and to publish with it. It signs a
+   request only while the remaining time of the earliest certificate in the
+   last good CA is longer than the requested lifetime. After that, the request
+   requeues with `CASignerUnusable` and gets no condition, also while
+   readiness passes. See [Remaining time of the last good CA](#remaining-time-of-the-last-good-ca).
+2. **Each replica fails readiness after about 10 minutes.** Each replica
+   counts its own failed attempts. The `certificate-authority` check fails
+   when the replica has 3 consecutive failed attempts and its first failure
+   is at least 10 minutes old. The periodic reload alone makes 10 attempts in
+   10 minutes, so the 10 minutes decide. The leader keeps the Lease and
+   continues to sign.
+3. **A node drain can then evict every replica.** The chart sets
+   `unhealthyPodEvictionPolicy: AlwaysAllow` on the PodDisruptionBudget. A pod
+   that is not Ready does not count as healthy. Thus `minAvailable: 1` does
+   not protect it, and the drain evicts it.
+4. **A new pod stops at startup.** It reads the refused file, logs the error
+   `create certificate authority: load CA from ...` and exits with code 1.
+   Kubelet restarts the container, and the pod goes into `CrashLoopBackOff`.
+   A restart of the container in a running pod has the same result.
+5. **With no running pod, the signer stops.** Nothing signs requests and
+   nothing publishes the `ClusterTrustBundle`. New pods that project a
+   `podCertificate` volume stay in `ContainerCreating`. Kubelet cannot
+   refresh the certificates of running pods, so they expire at the end of
+   their lifetime.
+6. **The threshold alerts go silent.** The `podcertificatesigner_ca_*` series
+   disappear with the last pod. The threshold expressions in
+   [Metrics](#metrics) then return no data and do not fire. The `absent()`
+   expression in [Metrics](#metrics) detects this state.
+
+While reloads fail, do not restart, drain or roll out the signer. Follow
+**CA failures** in [Troubleshooting](#troubleshooting).
+
+#### Remaining time of the last good CA
+
+The gauge `podcertificatesigner_ca_expiration_timestamp_seconds` reports the
+earliest `notAfter` of the CA that the replica holds. While reloads fail, this
+is the last good CA, not the refused file. This expression gives the remaining
+seconds on each replica:
+
+```promql
+podcertificatesigner_ca_expiration_timestamp_seconds - time()
+```
+
+When this value is shorter than the requested lifetime of a request, the
+signer does not issue that request. The requested lifetime is the `duration`
+annotation (default `24h`), limited by the `maxExpirationSeconds` of the
+request. Correct the Secret before the value is shorter than the longest
+lifetime that your workloads request.
 
 ## ClusterTrustBundle publication
 
@@ -288,10 +350,10 @@ queries.
 | `podcertificaterequests_total` | counter | `outcome`, `reason` | Does the signer deny or fail requests? It carries the SLI. |
 | `podcertificaterequest_requeues_total` | counter | `reason` | Does something retry forever? |
 | `podcertificaterequest_drops_total` | counter | `reason` | Do requests live longer than their pods? |
-| `ca_reload_attempts_total` | counter | `result` | Did the CA rotate, and do reloads fail? |
+| `ca_reload_attempts_total` | counter | `result` | Did the CA rotate, and do reloads fail? A change to an issuer in `tls.crt` only also counts as `changed`. |
 | `ca_reload_consecutive_failures` | gauge | — | Will this replica soon leave the Service? |
 | `ca_reload_last_success_timestamp_seconds` | gauge | — | Do reloads occur at all? |
-| `ca_expiration_timestamp_seconds` | gauge | — | When will the signer become unable to sign? |
+| `ca_expiration_timestamp_seconds` | gauge | — | When does the earliest certificate in `tls.crt` expire? Requests for a longer lifetime requeue from then on. |
 | `clustertrustbundle_publish_attempts_total` | counter | `result` | Does the leader still publish? Does someone else edit the bundle? |
 | `trust_bundle_certificates` | gauge | — | How many anchors does the signer publish? |
 
@@ -311,11 +373,15 @@ Operators cannot otherwise see two outages before they occur. These
 expressions find them:
 
 ```promql
-# The signer is about to be unable to issue a default-duration (24h)
-# certificate. Past this point requests requeue and pods sit in
-# ContainerCreating. The request gets no condition, only a rate-limited
-# CASignerUnusable warning event.
-podcertificatesigner_ca_expiration_timestamp_seconds - time() < 86400
+# The earliest certificate in tls.crt (the signing CA, an intermediate or the
+# root) expires in less than 8 days. A request whose lifetime ends after that
+# certificate requeues, and its pod sits in ContainerCreating. The request
+# gets no condition, only a rate-limited CASignerUnusable warning event.
+# 8 days is the default 24h lifetime plus 7 days to rotate. Use the longest
+# lifetime that your workloads request plus the time that you need to rotate.
+# This fires earlier than the 1-day threshold of earlier versions of this
+# guide, and it also fires for an intermediate or a root in tls.crt.
+podcertificatesigner_ca_expiration_timestamp_seconds - time() < 8 * 86400
 
 # The reload loop has stopped. It reloads every 60s regardless of events, so
 # nothing failing is not the same as everything working: a dropped watch or a
@@ -338,6 +404,42 @@ increase(podcertificatesigner_clustertrustbundle_publish_attempts_total{result="
   unless
 increase(podcertificatesigner_ca_reload_attempts_total{result="changed"}[1h]) > 0
 ```
+
+The threshold expressions above need at least one running signer pod. With no
+running pod, the `podcertificatesigner_ca_*` series disappear. The expressions
+then return no data and do not fire (see
+[A refused `tls.crt` keeps the last good CA until a restart](#a-refused-tlscrt-keeps-the-last-good-ca-until-a-restart)).
+This expression fires when no signer exports the CA series:
+
+```promql
+absent(podcertificatesigner_ca_expiration_timestamp_seconds)   # for: 5m
+```
+
+- It detects that no signer pod exports metrics. For example, every replica
+  stops at startup because the CA files are refused.
+- It also fires when Prometheus cannot scrape any signer pod, for example
+  after a change to the metrics endpoint or its authentication.
+- It does not detect one crashing pod next to a running pod. For example, in
+  a rollout the new pod stops at startup, but an old pod still exports the
+  series.
+- It does not fire for a replica that is not Ready, if your scrape
+  configuration also scrapes pods that are not Ready. Pod discovery
+  (`kubernetes_sd_configs` with `role: pod`) does that.
+- If one Prometheus scrapes more than one signer, add a label matcher for each
+  signer, for example `namespace`. Otherwise one running signer hides the
+  absence of the others.
+
+This expression detects the crashing pod next to a running pod. It needs
+kube-state-metrics and its metric `kube_pod_container_status_waiting_reason`,
+with the `namespace` and `container` labels of the signer pod:
+
+```promql
+max_over_time(kube_pod_container_status_waiting_reason{namespace="pcs-system", container="pod-certificate-signer", reason="CrashLoopBackOff"}[5m]) >= 1   # for: 10m
+```
+
+It fires for every startup failure, not only for refused CA files. The log of
+the previous container names the error. Because of `max_over_time` over 5
+minutes, it stays firing for up to 5 minutes after the pod recovers.
 
 Two facts help when you read these metrics:
 
@@ -367,8 +469,10 @@ more useful. The dashed vertical lines are CA rotations, from
   its predecessor.
 - The requeue burst comes from a CA with a lifetime too short for the
   requested certificate lifetime.
-- Issuance never stops. A failed reload keeps the last good CA, so the signer
-  continues to sign while the reload loop is broken.
+- Issuance does not stop in this exercise. A failed reload keeps the last
+  good CA, so the signer continues to sign while the reload loop is broken.
+  The last good CA in the exercise had more time left than the requested
+  lifetime. With less time left, the requests requeue with `CASignerUnusable`.
 
 Each panel reads through a `datasource` dashboard variable, not a hard-coded
 datasource uid. Thus it uses your default Prometheus on import, and it shows a
@@ -394,7 +498,9 @@ Three series stay at zero on a healthy cluster. This is not a fault:
   [Key types](./configuration.md#key-types)). Without the gate, kube-apiserver
   refuses the pod at admission. That failure shows on the pod or its workload,
   not as a signer denial in this counter. A failed CA reload keeps the
-  last good CA, so signing does not fail because of the reload.
+  last good CA, so the reload does not cause `SigningFailed`. When the last
+  good CA cannot cover a requested lifetime, the request requeues with
+  `CASignerUnusable` instead.
 
 The signer exports all three as zero from the first scrape. They do not appear
 only at the first occurrence. Thus an alert such as `rate(...) > 0` has a
@@ -410,6 +516,44 @@ series to evaluate immediately.
 > before the image, the old controller does not have the permissions it needs.
 > The chart `appVersion` sets the image tag, so the two ship as a unit. A normal
 > `helm upgrade` to a released chart version keeps them aligned.
+
+### Upgrade from 3.2.1 or earlier: check tls.crt first
+
+The current release checks every certificate in `tls.crt`. Releases up to
+3.2.1 read only the first certificate. Thus a file that 3.2.1 accepts can stop
+every new pod of the rollout, for example a file with an expired intermediate.
+The old pods keep running with the default rolling update, but the rollout
+does not finish.
+
+1. Before the upgrade, run the check mode of the new image on the CA files, as
+   [Check every certificate in tls.crt](./configuration.md#check-every-certificate-in-tlscrt)
+   describes. Correct the files until the check exits with 0.
+2. Compare the earliest expiry that the check prints with the longest
+   requested lifetime plus the time of the rollout. The requested lifetime is
+   the `duration` annotation (default `24h`), limited by the
+   `maxExpirationSeconds` of the request. Exit code 0 does not show that the
+   chain covers this time. When the earliest expiry is sooner, the new signer
+   requeues those requests with `CASignerUnusable`. Releases up to 3.2.1
+   bound the lifetime by the signing CA only, so an intermediate or a root
+   that expires first can stop issuance at the upgrade. Renew the limiting
+   certificate first.
+3. Optionally set `signer.ca.preUpgradeCheck.enabled: true`. The chart then
+   runs the same check as a `pre-upgrade` hook Job with the new image. When the
+   check refuses the files, `helm upgrade` fails before it changes the
+   Deployment, and the 3.2.1 pods continue to sign. Read the reason with
+   `kubectl -n pcs-system logs job/pod-certificate-signer-ca-check`. When the
+   container did not start, read the pod events instead. The hook
+   is off by default, because Argo CD also runs it at the first install, when
+   the CA Secret can be absent. See
+   [Check the CA before an upgrade](../charts/pod-certificate-signer/README.md#check-the-ca-before-an-upgrade).
+4. If a rollout already stopped on a refused file, do not delete the old pods.
+   Correct the Secret, or run `helm rollback`. A new pod reads the corrected
+   file at its next restart.
+
+The check mode does not check path length, name constraints or certificate
+policies. Verify the path of a workload certificate with `openssl verify` as
+well. A check of the signing CA alone does not find these errors (see
+[Check every certificate in tls.crt](./configuration.md#check-every-certificate-in-tlscrt)).
 
 ## Troubleshooting
 
@@ -432,28 +576,83 @@ ignores requests for other signer names and writes no condition on them.
 **CA failures.** A CA that is not valid fails each reload, but the signer keeps
 the last good CA.
 
+> [!WARNING]
+> **While reloads fail, do not restart, drain or roll out the signer.** A
+> running replica signs with the last good CA while the earliest `notAfter`
+> of that CA is later than the end of the requested lifetime. A new pod reads
+> the refused files and stops at startup. After 10 minutes of failures, no
+> replica is Ready, and a node drain can evict all of them. First correct the
+> Secret, or restore the last good Secret. Then make sure that the reload
+> succeeds (step 7 below). See
+> [A refused `tls.crt` keeps the last good CA until a restart](#a-refused-tlscrt-keeps-the-last-good-ca-until-a-restart).
+
+Before you apply corrected files, check them with the `--check-ca` mode of the
+signer binary. It runs the startup load code on the files, prints the result
+and exits with code 0 when the signer accepts them. Exit code 0 does not show
+that the earliest expiry is later than the end of the longest requested
+lifetime. Compare the earliest expiry that the check prints with that time.
+
+Use these commands to see the state. The names are the chart defaults:
+
+```sh
+# Readiness of each replica. 0/1 on every pod means that reloads failed on
+# every replica for at least 10 minutes.
+kubectl -n pcs-system get pods -l app.kubernetes.io/name=pod-certificate-signer
+
+# The reload error on each replica, with the pod name.
+kubectl -n pcs-system logs -l app.kubernetes.io/name=pod-certificate-signer \
+  --prefix --tail=-1 --since=15m | grep 'failed to reload CA certificate'
+
+# The startup error of a pod in CrashLoopBackOff.
+kubectl -n pcs-system logs <pod> --previous | grep 'create certificate authority'
+
+# The PodDisruptionBudget. With AlwaysAllow, a drain evicts a pod that is not
+# Ready, also when the budget allows no disruptions.
+kubectl -n pcs-system get pdb pod-certificate-signer \
+  -o jsonpath='{.spec.unhealthyPodEvictionPolicy} healthy={.status.currentHealthy}{"\n"}'
+```
+
+```promql
+# Consecutive failed reload attempts on each replica. 0 means that the last
+# reload succeeded.
+podcertificatesigner_ca_reload_consecutive_failures
+
+# Failed reload attempts in the last 15 minutes.
+increase(podcertificatesigner_ca_reload_attempts_total{result="failed"}[15m])
+```
+
 1. Search the controller logs for
    `failed to reload CA certificate; retaining the last-good CA`.
-2. Examine the CA with
-   `openssl x509 -in ca.pem -noout -text`.
-3. Make sure that the CA has `CA:TRUE` and `Certificate Sign`.
-4. Make sure that it is not expired, and that its `Not Before` is not more
+2. Read the error in that log line. It names the certificate and the check
+   that failed.
+3. Examine every certificate in `tls.crt`, not only the first. `openssl x509`
+   shows only the first certificate of a file. Follow
+   [Check every certificate in tls.crt](./configuration.md#check-every-certificate-in-tlscrt).
+4. Make sure that the signing CA (the first certificate) has `CA:TRUE` and
+   `Certificate Sign`, and that the private key matches it.
+5. Make sure that no certificate is expired, and that no `Not Before` is more
    than 5 minutes in the future.
-5. Make sure that the private key matches the certificate.
-6. Correct the Secret.
+6. Correct the Secret. Renew or remove the certificate that the error names.
 7. Check that the log shows `CA certificate reloaded successfully` and that
    `podcertificatesigner_ca_reload_consecutive_failures` is `0`.
 
 **CA cannot sign the request.** The request has no condition, and the
-`CASignerUnusable` warning event is on it. The CA expired, or its remaining
-validity is shorter than the requested certificate lifetime.
+`CASignerUnusable` warning event is on it. A certificate in `tls.crt` expired,
+or its remaining validity is shorter than the requested certificate lifetime.
+That certificate can be the signing CA, an intermediate or the root. The event
+message names it.
 
 1. Find the requests:
    `kubectl get events -A --field-selector reason=CASignerUnusable`.
-2. Rotate to a CA that is valid for longer than the requested lifetime (see
-   [Rotating the signing CA](#rotating-the-signing-ca)).
-3. Check that the requests get an `Issued` condition. The controller retries
-   them without more action.
+2. Find the certificate with the earliest `notAfter` in `tls.crt` with
+   [Check every certificate in tls.crt](./configuration.md#check-every-certificate-in-tlscrt).
+   Rotating only the signing CA does not help when an intermediate or the root
+   expires first.
+3. Renew that certificate so that it is valid for longer than the requested
+   lifetime (see [Rotating the signing CA](#rotating-the-signing-ca)).
+4. Check that the requests get an `Issued` condition. The controller retries
+   them with backoff and without more action. A CA reload does not wake them,
+   so this can take some minutes.
 
 **Configuration errors.** A `Denied` condition with reason
 `InvalidUnverifiedUserAnnotations` contains the exact error in its message:

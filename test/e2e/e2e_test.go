@@ -478,6 +478,12 @@ var _ = Describe("Manager", Ordered, Serial, func() {
 	// goweb_interop_test.go.
 	defineGowebInteropTests()
 
+	// The issuer chain of a three-level CA. It rotates the CA to a hierarchy
+	// and, in the nightly tier, switches to the x509-svid-profile, so it goes
+	// after the interop specs, which assert an exact rotation history. See
+	// issuer_chain_test.go.
+	defineIssuerChainTests()
+
 	// High availability goes after everything, and it is the one container that
 	// does not switch install profile: it uninstalls the release and installs
 	// its own two-replica deployment. Nothing above may run alongside a

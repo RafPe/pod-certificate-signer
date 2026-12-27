@@ -85,14 +85,30 @@ const metricsScrapePollInterval = 5 * time.Second
 func authorizeMetricsScrapes() {
 	GinkgoHelper()
 
+	// The cleanup of an earlier container deletes the scraper pod without
+	// waiting. A create while that pod terminates fails with AlreadyExists.
+	// Only standard output counts: a kubectl warning on standard error must
+	// not keep the wait running after the pod is gone.
+	Eventually(func(g Gomega) {
+		cmd := exec.Command("kubectl", "get", "pod", metricsScraperPod, "-n", namespace,
+			"--ignore-not-found=true", "-o", "name")
+		out, err := utils.RunStdout(cmd)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(strings.TrimSpace(out)).To(BeEmpty(), "the scraper pod of an earlier container still exists")
+	}, 2*time.Minute, 2*time.Second).Should(Succeed())
+
 	cmd := exec.Command("kubectl", "create", "clusterrolebinding", metricsScrapeBinding,
 		"--clusterrole", metricsReaderClusterRole,
 		"--serviceaccount", fmt.Sprintf("%s:%s", namespace, serviceAccountName))
 	_, err := utils.Run(cmd)
 	Expect(err).NotTo(HaveOccurred(), "Failed to authorize the metrics scrapes")
+	// A binding left behind makes the next create fail with AlreadyExists, so
+	// a failed delete fails the container that made it.
 	DeferCleanup(func() {
-		cmd := exec.Command("kubectl", "delete", "clusterrolebinding", metricsScrapeBinding, "--ignore-not-found=true")
-		_, _ = utils.Run(cmd)
+		cmd := exec.Command("kubectl", "delete", "clusterrolebinding", metricsScrapeBinding,
+			"--ignore-not-found=true", "--wait=true")
+		out, err := utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred(), "Failed to delete the metrics scrape binding: %s", out)
 	})
 
 	cmd = exec.Command("kubectl", "run", metricsScraperPod,
@@ -121,16 +137,18 @@ func authorizeMetricsScrapes() {
 		}`, metricsScraperLifetime, serviceAccountName))
 	_, err = utils.Run(cmd)
 	Expect(err).NotTo(HaveOccurred(), "Failed to create the metrics scraper pod")
+	// The next container waits for the pod to go, so this delete does not.
 	DeferCleanup(func() {
 		cmd := exec.Command("kubectl", "delete", "pod", metricsScraperPod, "-n", namespace,
 			"--ignore-not-found=true", "--wait=false")
-		_, _ = utils.Run(cmd)
+		out, err := utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred(), "Failed to delete the metrics scraper pod: %s", out)
 	})
 
 	Eventually(func(g Gomega) {
 		cmd := exec.Command("kubectl", "get", "pod", metricsScraperPod, "-n", namespace,
 			"-o", "jsonpath={.status.phase}")
-		phase, err := utils.Run(cmd)
+		phase, err := utils.RunStdout(cmd)
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(phase).To(Equal("Running"), "the metrics scraper pod is not running yet")
 	}).Should(Succeed())
@@ -138,11 +156,12 @@ func authorizeMetricsScrapes() {
 
 // scrapeControllerMetrics returns the exposition body from the controller pod's
 // metrics endpoint, read through the scraper pod's projected ServiceAccount
-// token.
+// token. It reads standard output only, so a kubectl warning does not end up
+// in the pod IP or in the body.
 func scrapeControllerMetrics(g Gomega) string {
 	cmd := exec.Command("kubectl", "get", "pod", controllerPodName, "-n", namespace,
 		"-o", "jsonpath={.status.podIP}")
-	podIP, err := utils.Run(cmd)
+	podIP, err := utils.RunStdout(cmd)
 	g.Expect(err).NotTo(HaveOccurred(), "Failed to read the controller pod IP")
 	g.Expect(podIP).NotTo(BeEmpty(), "the controller pod has no IP yet")
 
@@ -153,7 +172,7 @@ func scrapeControllerMetrics(g Gomega) string {
 		"curl -fsk -H \"Authorization: Bearer $(cat /var/run/secrets/kubernetes.io/serviceaccount/token)\" https://%s:9090/metrics",
 		podIP)
 	cmd = exec.Command("kubectl", "exec", metricsScraperPod, "-n", namespace, "--", "/bin/sh", "-c", script)
-	body, err := utils.Run(cmd)
+	body, err := utils.RunStdout(cmd)
 	g.Expect(err).NotTo(HaveOccurred(), "Failed to scrape the controller metrics endpoint")
 	g.Expect(body).To(ContainSubstring("podcertificatesigner_"),
 		"the scrape returned no signer metrics at all: %s", body)

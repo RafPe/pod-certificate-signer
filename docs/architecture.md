@@ -45,14 +45,14 @@ sequenceDiagram
             Rec->>API: Update status: Denied, emit Event
         else Configuration valid
             Rec->>CA: Sign leaf certificate
-            alt CA expired, or lifetime ends after the CA
+            alt A CA file certificate expired, or lifetime ends after it
                 CA-->>Rec: ErrCASignerUnusable
                 Rec->>Rec: Requeue with backoff, Warning Event
             else Other signing error
                 CA-->>Rec: Error
                 Rec->>API: Update status: Failed, emit Event
             else Signed
-                CA-->>Rec: Certificate chain (leaf, then CA)
+                CA-->>Rec: Certificate chain (leaf, CA, then CA issuers)
                 Rec->>API: Update status: Issued, emit Event
             end
         end
@@ -182,7 +182,7 @@ flowchart LR
 | --- | --- | --- |
 | **PodCertificateRequest reconciler** | Watches `PodCertificateRequest`s for the configured signer name. Reads the requesting pod with an uncached `get`. Runs the validation. Records the `Issued`, `Denied` or `Failed` outcome on the request status and emits an Event for it. Otherwise it requeues or drops the request. Writes the issuance audit record to stdout ([Auditing](./auditing.md), [ADR-0007](adr/0007-issuance-audit-record.md)). | **Yes**. controller-runtime gates controllers on leader election by default. See [ADR-0006](adr/0006-release-leader-lease-on-cancel.md). |
 | **Certificate configuration** | Parses the kubelet CSR and the annotation contract. Enforces the identity constraints. Resolves `${...}` interpolation. Validates duration, refresh time and EKU against the apiserver status contract. | Not applicable. The reconciler calls this library. |
-| **Certificate authority** | Holds the CA in memory. Reads the CA certificate and key from the read-only mount at startup. Reloads them on fsnotify events and every 60 seconds. Refuses a lifetime that ends after the CA expires. Signs the leaf certificate. Keeps up to `--max-previous-ca-certs` previous CAs in the trust bundle PEM. | No. Every replica keeps its CA current. |
+| **Certificate authority** | Holds the CA in memory. Reads the CA certificate, its issuer chain and the key from the read-only mount at startup, and checks every certificate in the file. Reloads them on fsnotify events and every 60 seconds, and keeps the last good CA when a reload fails a check. Refuses a lifetime that ends after the earliest `notAfter` in the file. Signs the leaf certificate and returns it with the CA and its issuers, without a self-signed root. Refuses a chain larger than the 102,400 bytes of `status.certificateChain`. Keeps up to `--max-previous-ca-certs` previous CAs in the trust bundle PEM. | No. Every replica keeps its CA current. |
 | **ClusterTrustBundle publisher** | Names and assembles the signer's `ClusterTrustBundle` from the trust bundle of the certificate authority. Publishes it at start, on each CA change and on a 10-minute drift-repair tick. Each publish gets the bundle, then creates or patches it. Runs one publish at a time and retries with backoff. At startup, every replica reads the existing bundle to load the previous-CA history ([ADR-0004](adr/0004-bootstrapped-previous-ca-history.md)). | **Yes**, for the publish. Only the elected leader writes the shared resource. The startup read runs on every replica. |
 | **Health and readiness** | Serves `/healthz` as a ping. Serves `/readyz`, which fails when the CA watcher stops, when CA reloads fail persistently, or when the last publish failed after retries. | No |
 | **Metrics** | Serves the bounded `podcertificatesigner_` Prometheus surface on `/metrics`, beside the controller-runtime metrics. Reads the CA gauges from the certificate authority at scrape time. The surface counts request outcomes, requeues, drops, CA reloads and trust bundle publishes, and has CA gauges. By default, each scrape needs HTTPS, a TokenReview and a SubjectAccessReview. [ADR-0005](adr/0005-bounded-metrics-surface.md): no label carries a pod, request or certificate identity. | No |

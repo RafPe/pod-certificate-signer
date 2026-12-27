@@ -59,6 +59,29 @@ func Run(cmd *exec.Cmd) (string, error) {
 	return string(output), nil
 }
 
+// RunStdout executes the provided command like Run, but returns only its
+// standard output. A warning that kubectl prints on standard error then does
+// not change the result. The error still carries standard error.
+func RunStdout(cmd *exec.Cmd) (string, error) {
+	dir, _ := GetProjectDir()
+	cmd.Dir = dir
+
+	cmd.Env = append(os.Environ(), "GO111MODULE=on")
+	command := strings.Join(cmd.Args, " ")
+	_, _ = fmt.Fprintf(GinkgoWriter, "running: %q\n", command)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	output, err := cmd.Output()
+	if stderr.Len() > 0 {
+		_, _ = fmt.Fprintf(GinkgoWriter, "stderr of %q: %s\n", command, stderr.String())
+	}
+	if err != nil {
+		return string(output), fmt.Errorf("%q failed with error %q: %w", command, stderr.String(), err)
+	}
+
+	return string(output), nil
+}
+
 // UninstallCertManager uninstalls the cert manager
 func UninstallCertManager() {
 	url := fmt.Sprintf(certmanagerURLTmpl, certmanagerVersion)
