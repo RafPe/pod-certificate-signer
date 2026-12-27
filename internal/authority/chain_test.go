@@ -333,3 +333,33 @@ func TestReloadPicksUpTheChain(t *testing.T) {
 		t.Fatalf("trust bundle size = %d, want 1: an unchanged CA must not enter the history", got)
 	}
 }
+
+// Certificates reports the whole certificate file, the root included, while
+// the chain that Sign sends leaves the root out.
+func TestCertificatesListsTheFileInOrder(t *testing.T) {
+	h := newThreeLevel(t)
+	certPath, keyPath := writeChainFiles(t, t.TempDir(), h.issuing.key, h.issuing.cert, h.intermediate.cert, h.root.cert)
+	ca, err := New(certPath, keyPath)
+	if err != nil {
+		t.Fatalf("New() = %v", err)
+	}
+
+	got := ca.Certificates()
+	want := []*x509.Certificate{h.issuing.cert, h.intermediate.cert, h.root.cert}
+	if len(got) != len(want) {
+		t.Fatalf("Certificates() returned %d certificates, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if !got[i].Equal(want[i]) {
+			t.Errorf("Certificates()[%d] = %s, want %s", i, got[i].Subject, want[i].Subject)
+		}
+	}
+	if len(ca.chain) != 1 {
+		t.Errorf("chain holds %d certificates, want 1: the root stays out", len(ca.chain))
+	}
+
+	got[0] = nil
+	if ca.Certificates()[0] == nil {
+		t.Error("Certificates() returned the internal slice, want a copy")
+	}
+}

@@ -12,8 +12,12 @@ import (
 )
 
 // stdoutOwner is the one file that may name os.Stdout: it hands stdout to the
-// audit sink.
+// audit sink, and to the --check-ca output, which exits before the audit sink
+// exists.
 const stdoutOwner = "cmd/podcertificate-signer/main.go"
+
+// stdoutOwnerUses is how many times stdoutOwner names os.Stdout.
+const stdoutOwnerUses = 2
 
 // TestNothingElseWritesToStdout keeps stdout for the issuance audit records.
 // A consumer reads every stdout line as one JSON audit record, so any other
@@ -21,7 +25,7 @@ const stdoutOwner = "cmd/podcertificate-signer/main.go"
 //
 // The scan parses every Go file under cmd/ and internal/ and fails on a call
 // to fmt.Print, fmt.Printf or fmt.Println and on any use of os.Stdout. The
-// only exception is one os.Stdout in stdoutOwner.
+// only exception is stdoutOwnerUses uses of os.Stdout in stdoutOwner.
 func TestNothingElseWritesToStdout(t *testing.T) {
 	root := repoRoot(t)
 	stdoutUses := 0
@@ -48,8 +52,9 @@ func TestNothingElseWritesToStdout(t *testing.T) {
 			t.Fatalf("walk %s: %v", dir, err)
 		}
 	}
-	if stdoutUses != 1 {
-		t.Errorf("%s uses os.Stdout %d times, want 1: the audit sink wiring", stdoutOwner, stdoutUses)
+	if stdoutUses != stdoutOwnerUses {
+		t.Errorf("%s uses os.Stdout %d times, want %d: the audit sink and the --check-ca output",
+			stdoutOwner, stdoutUses, stdoutOwnerUses)
 	}
 }
 

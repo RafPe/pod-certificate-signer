@@ -74,7 +74,11 @@ type CertificateAuthority struct {
 	// rejects a leaf once any certificate on its path has expired. load
 	// replaces it together with certificate and chain.
 	expiry *x509.Certificate
-	signer crypto.Signer
+	// certificates holds every certificate of the certificate file in file
+	// order: the CA, its issuers and a trailing self-signed root. load
+	// replaces it together with certificate and chain.
+	certificates []*x509.Certificate
+	signer       crypto.Signer
 	// previousCAs is the retained history of CAs that were current before the
 	// one loaded now. It is ordered by how recently each was current, least
 	// recent first, and keyed by certificate identity: a certificate appears at
@@ -238,7 +242,7 @@ func (ca *CertificateAuthority) load() (bool, error) {
 	// tls.LoadX509KeyPair has already refused a first certificate that does
 	// not match the key. The rest of the file must be the issuer chain of
 	// that certificate, or the signer would publish a chain nobody can build.
-	chain, expiry, err := parseIssuerChain(caCert, keyPair.Certificate[1:], time.Now())
+	certificates, chain, expiry, err := parseIssuerChain(caCert, keyPair.Certificate[1:], time.Now())
 	if err != nil {
 		return false, wrap(err)
 	}
@@ -278,6 +282,7 @@ func (ca *CertificateAuthority) load() (bool, error) {
 	ca.certificate = caCert
 	ca.chain = chain
 	ca.expiry = expiry
+	ca.certificates = certificates
 	ca.signer = signer
 	ca.fingerprint = fingerprint
 
@@ -308,37 +313,40 @@ func (ca *CertificateAuthority) load() (bool, error) {
 //
 // It also returns the certificate in the file with the earliest NotAfter, the
 // CA included, so that Sign can bound the leaf lifetime by it. ADR-0012
-// records this decision.
-func parseIssuerChain(caCert *x509.Certificate, rest [][]byte, now time.Time) ([]*x509.Certificate, *x509.Certificate, error) {
+// records this decision. It returns every certificate of the file in file
+// order too, the CA and the root included, for the --check-ca output.
+func parseIssuerChain(
+	caCert *x509.Certificate, rest [][]byte, now time.Time,
+) (certificates, chain []*x509.Certificate, expiry *x509.Certificate, err error) {
 	if len(rest) > maxIssuerCertificates {
-		return nil, nil, fmt.Errorf("the certificate file holds %d certificates after the CA certificate, more than the limit of %d",
+		return nil, nil, nil, fmt.Errorf("the certificate file holds %d certificates after the CA certificate, more than the limit of %d",
 			len(rest), maxIssuerCertificates)
 	}
 	if len(rest) > 0 && isSelfSigned(caCert) {
-		return nil, nil, fmt.Errorf("the CA certificate (%s) is self-signed, but %d certificates follow it in the certificate file",
+		return nil, nil, nil, fmt.Errorf("the CA certificate (%s) is self-signed, but %d certificates follow it in the certificate file",
 			caCert.Subject, len(rest))
 	}
 
 	seen := map[string]int{string(caCert.Raw): 0}
 	for i, der := range rest {
 		if first, ok := seen[string(der)]; ok {
-			return nil, nil, fmt.Errorf("chain certificate %d repeats chain certificate %d", i+1, first)
+			return nil, nil, nil, fmt.Errorf("chain certificate %d repeats chain certificate %d", i+1, first)
 		}
 		seen[string(der)] = i + 1
 	}
 
-	chain := make([]*x509.Certificate, 0, len(rest))
-	expiry := caCert
+	chain = make([]*x509.Certificate, 0, len(rest))
+	expiry = caCert
 	for i, der := range rest {
 		cert, err := x509.ParseCertificate(der)
 		if err != nil {
-			return nil, nil, fmt.Errorf("parse chain certificate %d: %w", i+1, err)
+			return nil, nil, nil, fmt.Errorf("parse chain certificate %d: %w", i+1, err)
 		}
 		if i+1 < len(rest) && isSelfSigned(cert) {
-			return nil, nil, fmt.Errorf("chain certificate %d (%s) is a self-signed root, but certificates follow it", i+1, cert.Subject)
+			return nil, nil, nil, fmt.Errorf("chain certificate %d (%s) is a self-signed root, but certificates follow it", i+1, cert.Subject)
 		}
 		if err := validateValidityPeriod(cert, now); err != nil {
-			return nil, nil, fmt.Errorf("chain certificate %d (%s): %w", i+1, cert.Subject, err)
+			return nil, nil, nil, fmt.Errorf("chain certificate %d (%s): %w", i+1, cert.Subject, err)
 		}
 		if cert.NotAfter.Before(expiry.NotAfter) {
 			expiry = cert
@@ -347,9 +355,10 @@ func parseIssuerChain(caCert *x509.Certificate, rest [][]byte, now time.Time) ([
 	}
 
 	if err := verifyChainLinks(append([]*x509.Certificate{caCert}, chain...)); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
+	certificates = append([]*x509.Certificate{caCert}, chain...)
 	if n := len(chain); n > 0 && isSelfSigned(chain[n-1]) {
 		chain = chain[:n-1]
 	}
@@ -361,10 +370,10 @@ func parseIssuerChain(caCert *x509.Certificate, rest [][]byte, now time.Time) ([
 		size += len(certificatePEM(cert.Raw))
 	}
 	if err := checkCertificateChainSize(size); err != nil {
-		return nil, nil, fmt.Errorf("the CA certificate and its issuer chain: %w", err)
+		return nil, nil, nil, fmt.Errorf("the CA certificate and its issuer chain: %w", err)
 	}
 
-	return chain, expiry, nil
+	return certificates, chain, expiry, nil
 }
 
 // maxCAFileBytes bounds how much of the certificate file and of the key file
@@ -750,6 +759,15 @@ func (ca *CertificateAuthority) CertificateNotAfter() time.Time {
 	}
 
 	return ca.expiry.NotAfter
+}
+
+// Certificates returns every certificate of the loaded certificate file in
+// file order: the CA certificate, its issuers and a trailing self-signed root.
+func (ca *CertificateAuthority) Certificates() []*x509.Certificate {
+	ca.mu.Lock()
+	defer ca.mu.Unlock()
+
+	return slices.Clone(ca.certificates)
 }
 
 // TrustBundleSize reports how many certificates the in-memory trust bundle

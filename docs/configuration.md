@@ -1054,6 +1054,11 @@ directly.
         record. Off by default: the record has only their names.
   -ca-cert-path string        CA certificate file.
   -ca-key-path string         CA private key file.
+  -check-ca
+        Check the files of -ca-cert-path and -ca-key-path with the load code
+        of the startup, print the result and exit: 0 when the signer accepts
+        the files, 1 when it refuses them. Needs no -signer-name, no
+        kubeconfig and no network.
   -cluster-fqdn string        FQDN of the cluster (default "cluster.local").
   -enable-annotation-interpolation
         Allow ${...} placeholders in certificate configuration annotations,
