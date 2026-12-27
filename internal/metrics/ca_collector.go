@@ -60,10 +60,10 @@ func NewCACollector(ca CAState) prometheus.Collector {
 			nil, nil),
 		expiration: prometheus.NewDesc(
 			prometheus.BuildFQName(Namespace, "", "ca_expiration_timestamp_seconds"),
-			"When the loaded CA certificate, or an earlier-expiring issuer after it in tls.crt, expires, as a Unix timestamp. "+
-				"The signer refuses to sign once a requested lifetime "+
-				"would run past it, so this minus time() falling below the default certificate duration means the signer is "+
-				"about to be unable to issue anything.",
+			"The earliest notAfter of the certificates in the loaded tls.crt, as a Unix timestamp: the signing CA, "+
+				"an issuer after it, or a root at the end of the file that the signer does not return. "+
+				"The signer refuses a request whose lifetime would run past it, so when this minus time() falls below "+
+				"a requested lifetime, those requests requeue. Requests for a shorter lifetime still issue.",
 			nil, nil),
 		trustBundleSize: prometheus.NewDesc(
 			prometheus.BuildFQName(Namespace, "", "trust_bundle_certificates"),

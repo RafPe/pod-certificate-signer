@@ -75,6 +75,15 @@ The signing CA is in `signer.ca`, with an explicit `source`:
   volumeMounts: [ ... ]
   ```
 
+The certificate file holds the signing CA first and its issuers after it, in
+order, for both sources. The signer returns the issuers in each issued chain.
+It checks every certificate in the file and does not start with a file that
+fails a check, for example an expired intermediate. Releases up to 3.2.1 read
+only the first certificate. Before you upgrade, follow
+[Check every certificate in tls.crt](../../docs/configuration.md#check-every-certificate-in-tlscrt).
+[Intermediate CAs](../../docs/configuration.md#intermediate-cas) gives the
+checks.
+
 > The `signer.ca` block above replaces the old `signer.ca_cert_path` and
 > `signer.ca_key_path` values. `secretRef` mode replaces the manual
 > `volumes`/`volumeMounts` CA configuration. To keep the old

@@ -28,23 +28,46 @@ The signer reads every certificate in `tls.crt` and treats the file as the
 issuer chain of the signing CA. Code: `parseIssuerChain` and `Sign` in
 `internal/authority/authority.go`.
 
-1. **Order.** Each certificate must be signed by the next one. A file out of
-   order, or with a certificate from another hierarchy, is refused.
-2. **Validity.** Each certificate must be valid now. The `notBefore` check has
+1. **Input.** The signer reads `tls.crt` and `tls.key` once per load, at most
+   256 KiB each. Every PEM block must decode and be complete. `pem.Decode`
+   skips a damaged block, so the signer counts the block markers to find one.
+   At most 8 certificates may follow the signing CA.
+2. **Order.** Each certificate must name the next one as its issuer
+   (`RawIssuer` equal to the `RawSubject` of the next one) and be signed by
+   it. A signature alone is not enough: two issuers can share a key, and a
+   verifier finds the issuer by name. A file out of order, or with a
+   certificate from another hierarchy, is refused. A cross-signed issuer has
+   the name and key of the original, so it loads.
+3. **Repeats and roots.** A certificate that repeats an earlier one (same DER)
+   is refused (RFC 5280, section 6.1). A certificate after a self-signed root
+   is refused. A self-signed signing CA must be the only certificate. Go does
+   not check SHA-1 signatures, so the signer checks a SHA-1 self-signature
+   itself, to recognise a legacy root. A CA renewed under the same name with a
+   new key is not a root.
+4. **Validity.** Each certificate must be valid now. The `notBefore` check has
    the same 5-minute clock skew tolerance as the signing CA. This applies to
    the signing CA, to each issuer, and to a self-signed root at the end of the
-   file.
-3. **Refusal.** At startup a refused file stops the signer. On a reload the
-   signer keeps the last good CA and chain and records a failed reload.
-4. **Output.** `certificateChain` holds the leaf, the signing CA and its
+   file. The tolerance has an effect: an issuer whose `notBefore` is less than
+   5 minutes in the future loads and signs at once, and verifiers reject those
+   chains until that time.
+5. **Refusal.** At startup a refused file stops the signer. On a reload the
+   signer keeps the last good CA, chain, expiry and fingerprint and records a
+   failed reload.
+6. **Output.** `certificateChain` holds the leaf, the signing CA and its
    issuers. A self-signed root at the end of the file is not returned.
    Verifiers hold the root as their trust anchor. Sign checks each link of the
    chain that it returns. A broken link is a terminal `SigningFailed`.
-5. **Lifetime.** The leaf `notAfter` is not later than the earliest
+7. **Size.** Kubernetes accepts at most 102,400 bytes in
+   `status.certificateChain`. The API server refuses a larger status, and the
+   controller treats that refusal as transient and signs again on each retry.
+   So the signer refuses a CA and issuer chain that alone exceed the limit at
+   load, and Sign refuses a chain with the leaf that exceeds it with a terminal
+   `SigningFailed`. The request fails once and is not signed again.
+8. **Lifetime.** The leaf `notAfter` is not later than the earliest
    `notAfter` of all certificates in `tls.crt`, the root included. A request
    that would end later is refused with `ErrCASignerUnusable` and requeued.
    This is the behavior that already applied to the signing CA.
-6. **Metric.** `ca_expiration_timestamp_seconds` reports that earliest
+9. **Metric.** `ca_expiration_timestamp_seconds` reports that earliest
    `notAfter`. The existing expiry alert then also covers the intermediates.
 
 A file with only the signing CA, or the signing CA and its root, gives the
@@ -54,15 +77,29 @@ same output as before: the leaf, then the CA.
 
 - A verifier that trusts only the root can verify the leaf of a three-level
   hierarchy.
-- A `tls.crt` that was accepted before can now be refused: a file with an
-  expired or not-yet-valid issuer, or a file with certificates out of order.
-  Such a file produced chains that verifiers reject, so the refusal moves a
-  silent failure to startup or to a failed reload.
+- **Breaking change.** A `tls.crt` that `main` before this change and release
+  3.2.1 accept can now be refused. Examples: a file with an expired or
+  not-yet-valid intermediate, a certificate out of order or from another
+  hierarchy, a repeated certificate or a damaged PEM block after the signing
+  CA. Those releases read only the first certificate. Not every such file
+  produced chains that verifiers reject: a verifier that trusts the signing CA
+  directly, for example through the `ClusterTrustBundle`, accepted the leaves.
+  After the upgrade the signer stops at startup with such a file. A running
+  signer keeps its last good CA on a reload, but a new pod of the rollout has
+  none. Operators must check every certificate in `tls.crt` before the
+  rollout. The release is a major version for this reason.
 - When an intermediate expires before the signing CA, issuance stops earlier
   than before. Requests requeue with `CASignerUnusable` until the CA is
   rotated. The expiry gauge shows this in advance.
-- The signer does not check name constraints, policy constraints or path
-  length in `tls.crt`. Verifiers still check them.
+- The signer checks each link, not the path. It does not check name
+  constraints, policy constraints or path length in `tls.crt`. An issuer
+  without a key usage extension passes the link check. A verifier that trusts
+  only the root checks these constraints and can reject a leaf that the signer
+  issued, for example under an intermediate with path length 0 or with a name
+  constraint that excludes the SPIFFE trust domain. A verifier that trusts the
+  signing CA directly does not see the issuers and accepts the leaf. Unit
+  tests record this behavior. Refusing such chains at load is a separate
+  compatibility decision.
 - A root that is not in `tls.crt` is not checked. The signer has no copy of
   it.
 
@@ -83,6 +120,14 @@ same output as before: the leaf, then the CA.
   the bound could cover only the returned chain. A verifier also rejects a
   path when its root has expired. When the root is in `tls.crt`, the signer
   includes it.
+- **Keep the old input contract and make the checks opt-in.** A minor release
+  would then not refuse any file that 3.2.1 accepts. A verifier that trusts
+  only the root would still get broken chains by default. This change is a
+  major release with the checks on by default instead.
+- **Compare names only after normalization.** Some verifiers compare
+  distinguished names after normalization. Go compares the raw bytes, so the
+  signer does the same. An issuer whose name differs only in its encoding is
+  refused.
 - **Validate the chain with `x509.Verify` against the root.** The signer often
   has no root: `tls.crt` may end at the intermediate. A link check with
   `CheckSignatureFrom` and an explicit validity check work with or without the

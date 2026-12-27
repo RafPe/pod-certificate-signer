@@ -288,10 +288,10 @@ queries.
 | `podcertificaterequests_total` | counter | `outcome`, `reason` | Does the signer deny or fail requests? It carries the SLI. |
 | `podcertificaterequest_requeues_total` | counter | `reason` | Does something retry forever? |
 | `podcertificaterequest_drops_total` | counter | `reason` | Do requests live longer than their pods? |
-| `ca_reload_attempts_total` | counter | `result` | Did the CA rotate, and do reloads fail? |
+| `ca_reload_attempts_total` | counter | `result` | Did the CA rotate, and do reloads fail? A change to an issuer in `tls.crt` only also counts as `changed`. |
 | `ca_reload_consecutive_failures` | gauge | — | Will this replica soon leave the Service? |
 | `ca_reload_last_success_timestamp_seconds` | gauge | — | Do reloads occur at all? |
-| `ca_expiration_timestamp_seconds` | gauge | — | When will the signer become unable to sign? |
+| `ca_expiration_timestamp_seconds` | gauge | — | When does the earliest certificate in `tls.crt` expire? Requests for a longer lifetime requeue from then on. |
 | `clustertrustbundle_publish_attempts_total` | counter | `result` | Does the leader still publish? Does someone else edit the bundle? |
 | `trust_bundle_certificates` | gauge | — | How many anchors does the signer publish? |
 
@@ -311,12 +311,15 @@ Operators cannot otherwise see two outages before they occur. These
 expressions find them:
 
 ```promql
-# The signer is about to be unable to issue a default-duration (24h)
-# certificate. Past this point requests requeue and pods sit in
-# ContainerCreating. The request gets no condition, only a rate-limited
-# CASignerUnusable warning event. The gauge reports the earliest expiry in
-# tls.crt: the signing CA, an intermediate or the root.
-podcertificatesigner_ca_expiration_timestamp_seconds - time() < 86400
+# The earliest certificate in tls.crt (the signing CA, an intermediate or the
+# root) expires in less than 8 days. A request whose lifetime ends after that
+# certificate requeues, and its pod sits in ContainerCreating. The request
+# gets no condition, only a rate-limited CASignerUnusable warning event.
+# 8 days is the default 24h lifetime plus 7 days to rotate. Use the longest
+# lifetime that your workloads request plus the time that you need to rotate.
+# This fires earlier than the 1-day threshold of earlier versions of this
+# guide, and it also fires for an intermediate or a root in tls.crt.
+podcertificatesigner_ca_expiration_timestamp_seconds - time() < 8 * 86400
 
 # The reload loop has stopped. It reloads every 60s regardless of events, so
 # nothing failing is not the same as everything working: a dropped watch or a
@@ -435,26 +438,36 @@ the last good CA.
 
 1. Search the controller logs for
    `failed to reload CA certificate; retaining the last-good CA`.
-2. Examine the CA with
-   `openssl x509 -in ca.pem -noout -text`.
-3. Make sure that the CA has `CA:TRUE` and `Certificate Sign`.
-4. Make sure that it is not expired, and that its `Not Before` is not more
+2. Read the error in that log line. It names the certificate and the check
+   that failed.
+3. Examine every certificate in `tls.crt`, not only the first. `openssl x509`
+   shows only the first certificate of a file. Follow
+   [Check every certificate in tls.crt](./configuration.md#check-every-certificate-in-tlscrt).
+4. Make sure that the signing CA (the first certificate) has `CA:TRUE` and
+   `Certificate Sign`, and that the private key matches it.
+5. Make sure that no certificate is expired, and that no `Not Before` is more
    than 5 minutes in the future.
-5. Make sure that the private key matches the certificate.
-6. Correct the Secret.
+6. Correct the Secret. Renew or remove the certificate that the error names.
 7. Check that the log shows `CA certificate reloaded successfully` and that
    `podcertificatesigner_ca_reload_consecutive_failures` is `0`.
 
 **CA cannot sign the request.** The request has no condition, and the
-`CASignerUnusable` warning event is on it. The CA expired, or its remaining
-validity is shorter than the requested certificate lifetime.
+`CASignerUnusable` warning event is on it. A certificate in `tls.crt` expired,
+or its remaining validity is shorter than the requested certificate lifetime.
+That certificate can be the signing CA, an intermediate or the root. The event
+message names it.
 
 1. Find the requests:
    `kubectl get events -A --field-selector reason=CASignerUnusable`.
-2. Rotate to a CA that is valid for longer than the requested lifetime (see
-   [Rotating the signing CA](#rotating-the-signing-ca)).
-3. Check that the requests get an `Issued` condition. The controller retries
-   them without more action.
+2. Find the certificate with the earliest `notAfter` in `tls.crt` with
+   [Check every certificate in tls.crt](./configuration.md#check-every-certificate-in-tlscrt).
+   Rotating only the signing CA does not help when an intermediate or the root
+   expires first.
+3. Renew that certificate so that it is valid for longer than the requested
+   lifetime (see [Rotating the signing CA](#rotating-the-signing-ca)).
+4. Check that the requests get an `Issued` condition. The controller retries
+   them with backoff and without more action. A CA reload does not wake them,
+   so this can take some minutes.
 
 **Configuration errors.** A `Denied` condition with reason
 `InvalidUnverifiedUserAnnotations` contains the exact error in its message:

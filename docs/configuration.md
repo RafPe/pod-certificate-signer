@@ -989,7 +989,9 @@ The controller does these validations by default:
    load.
 4. **CA valid.** The certificate must be a CA certificate with the `certSign`
    key usage. It must not be expired. Its `NotBefore` must not be more than 5
-   minutes in the future.
+   minutes in the future. Every certificate after it in `tls.crt` must pass the
+   checks in [Intermediate CAs](#intermediate-cas): order, validity, no
+   repeats, no damaged PEM block and the size limits.
 5. **Request configuration.** The signer validates the
    `unverifiedUserAnnotations` (or the deprecated pod annotations). It uses the
    same constraints that the apiserver applies to the request status. Thus it
@@ -1130,35 +1132,128 @@ signer:
 #### Intermediate CAs
 
 The signing CA can be an intermediate CA. Put the signing CA first in
-`tls.crt` and its issuers after it, as cert-manager writes `tls.crt`. The
-signer returns this chain in each `certificateChain`: the leaf, the signing CA
-and then its issuers. It does not return a self-signed root at the end of
-`tls.crt`. Verifiers must hold that root as their trust anchor. When `tls.crt`
-holds only the signing CA, the chain is the leaf and the signing CA.
+`tls.crt` and its issuers after it, in order, as cert-manager writes `tls.crt`.
+The same order applies to both CA sources of the chart, `secretRef` and `file`.
+The signer returns this chain in each `certificateChain`: the leaf, the signing
+CA and then its issuers. It does not return a self-signed root at the end of
+`tls.crt`. Verifiers must hold that root as their trust anchor. cert-manager
+usually does not write the root into `tls.crt`, and the signer does not need
+it. When `tls.crt` holds only the signing CA, the chain is the leaf and the
+signing CA. The signer always returns the signing CA, also when it is
+self-signed.
+
+The issued chain is not the trust bundle. The `ClusterTrustBundle` holds the
+current and the previous signing CAs only, not their issuers or the root. A
+workload that trusts the `ClusterTrustBundle` trusts the signing CA directly.
+A verifier that trusts only the root uses the issuers in the chain.
 
 The signer reads the chain each time that it loads the CA, so a CA reload also
-reloads the chain. It refuses the files in these cases:
+reloads the chain. A change to an issuer only, with the same signing CA, is a
+CA change too. The signer refuses the files in these cases:
 
 - The first certificate in `tls.crt` does not match `tls.key`.
-- A certificate in `tls.crt` is not signed by the certificate after it.
+- A PEM block in `tls.crt` is damaged or incomplete, for example a block with
+  bad base64 or without its `END` line. Text between blocks is allowed.
+- `tls.crt` or `tls.key` is larger than 256 KiB, or more than 8 certificates
+  follow the signing CA.
+- A certificate does not name the certificate after it as its issuer, or is
+  not signed by it.
+- A certificate repeats an earlier one, or a certificate follows a self-signed
+  root. A self-signed signing CA must be the only certificate.
 - A certificate in `tls.crt` has expired, or its `notBefore` is more than 5
   minutes in the future. This applies to the signing CA, to each issuer and to
   a root at the end of the file.
+- The signing CA and its issuers take more than 102,400 bytes of PEM, the
+  limit of `status.certificateChain`. No leaf fits after them.
 
-At startup the signer then does not start. On a reload it keeps the last good
+The 5-minute tolerance absorbs a small clock difference between the issuer of
+the CA and the node. It has an effect: a certificate whose `notBefore` is less
+than 5 minutes in the future loads, and the signer issues with it at once.
+Verifiers apply no such tolerance and reject those chains until the
+`notBefore`. Rotate to a new issuer only after its `notBefore` has passed on
+the verifiers.
+
+At startup a refused file stops the signer. On a reload it keeps the last good
 CA and chain and records a failed reload. Sign also checks each link of the
-chain that it returns. A broken link fails the request with `SigningFailed` and
-a `failed` audit record.
+chain that it returns, and the size of the chain with the leaf. A broken link,
+or a chain larger than 102,400 bytes, fails the request with `SigningFailed`.
+The signer then also writes a `failed` audit record, when auditing is enabled
+and the `Failed` status write succeeded. It does not sign the request again.
 
 A leaf `notAfter` is never later than the earliest `notAfter` in `tls.crt`.
 That certificate can be the signing CA, an intermediate, or the root. A
 verifier rejects a leaf when any certificate on its path has expired. When the
 requested lifetime ends after that `notAfter`, the signer does not issue a
 shorter certificate. It requeues the request with the `CASignerUnusable`
-reason, the same as for an expiring signing CA. A CA rotation then lets the
-request succeed. The gauge `ca_expiration_timestamp_seconds` reports this
-earliest `notAfter`, so the expiry alert in
-[operations.md](operations.md#metrics) also covers the intermediates.
+reason, the same as for an expiring signing CA. The request retries with
+backoff. A CA reload does not wake it, so it can take some minutes to issue
+after you renew the limiting certificate. The gauge
+`ca_expiration_timestamp_seconds` reports this earliest `notAfter`, also when
+it belongs to a root that the signer does not return. The expiry alert in
+[operations.md](operations.md#metrics) uses it.
+
+The signer checks each link of the chain, not the whole path. It does not
+check path length constraints, name constraints or certificate policies. An
+issuer without a key usage extension passes the link check, and an issuer with
+a key usage extension must have `keyCertSign`. The signing CA must have
+`keyCertSign` in all cases. The two trust models check different things:
+
+| Verifier trusts | Checks path length and name constraints of the issuers |
+| --- | --- |
+| Only the root | Yes. A leaf outside the constraints of an issuer fails. |
+| The signing CA, for example through the `ClusterTrustBundle` | No. The issuers are not on its path. |
+
+Thus a chain can load and issue, and a verifier that trusts only the root can
+still reject the leaf. Check the constraints of your issuers against the SANs
+that the signer issues, for example the SPIFFE trust domain. ADR-0012 records
+this limit.
+
+#### Check every certificate in tls.crt
+
+Do this check before you upgrade to the release with this change, and before
+each CA rotation. The signer checks every certificate in `tls.crt`, not only
+the first one. `openssl x509` shows only the first certificate of a file.
+
+1. Read `tls.crt` from the Secret:
+
+   ```sh
+   kubectl -n pcs-system get secret podcertificate-signer-ca \
+     -o jsonpath='{.data.tls\.crt}' | base64 -d > tls.crt
+   ```
+
+2. Show each certificate. Each block must print without an error:
+
+   ```sh
+   awk '/-----BEGIN/{n++} n{print > ("cert-" n ".pem")}' tls.crt
+   for f in cert-*.pem; do
+     echo "== $f"
+     openssl x509 -in "$f" -noout -subject -issuer -startdate -enddate
+   done
+   ```
+
+3. Check the output:
+   - The `issuer` of each certificate is the `subject` of the next one.
+   - No certificate appears twice, and nothing follows a self-signed root
+     (`subject` equal to `issuer`).
+   - No `notAfter` (`enddate`) is in the past, and no `notBefore`
+     (`startdate`) is in the future.
+4. If you have the root, verify the whole path. The command must print
+   `tls.crt: OK`:
+
+   ```sh
+   openssl verify -CAfile root.pem -untrusted tls.crt tls.crt
+   ```
+
+5. Correct `tls.crt` before the rollout. Renew an expired issuer. Remove a
+   certificate that is not in the issuer chain of the signing CA, and remove a
+   repeated certificate.
+
+Releases up to 3.2.1 read only the first certificate in `tls.crt`. They
+accepted a file with an expired intermediate or an unrelated certificate after
+the signing CA. A verifier that trusts the signing CA directly still accepted
+their leaves. The current release refuses such a file and does not start. A
+running signer keeps its last good CA, but a new pod of the rollout has no
+last good CA.
 
 ### Metrics authentication
 

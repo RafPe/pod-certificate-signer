@@ -38,7 +38,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Time until the loaded CA's notAfter. When this drops below the longest certificate lifetime the signer is asked for, it stops being able to issue and requests start requeueing instead of failing - see the requeue panel. Rotate well before zero.",
+      "description": "Time until the earliest notAfter in the loaded tls.crt: the signing CA, an intermediate or the root. A request whose lifetime is longer than this requeues instead of failing - see the requeue panel. Shorter requests still issue. Renew the certificate that expires first well before its lifetime is shorter than the longest requested lifetime.",
       "fieldConfig": {
         "defaults": {
           "decimals": 0,
@@ -52,11 +52,11 @@
               },
               {
                 "color": "orange",
-                "value": 86400
+                "value": 691200
               },
               {
                 "color": "yellow",
-                "value": 604800
+                "value": 1209600
               },
               {
                 "color": "green",
@@ -99,7 +99,7 @@
           "refId": "A"
         }
       ],
-      "title": "CA expires in",
+      "title": "Earliest CA certificate expires in",
       "type": "stat"
     },
     {
