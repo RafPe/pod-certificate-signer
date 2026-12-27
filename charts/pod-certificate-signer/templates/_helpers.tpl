@@ -89,6 +89,64 @@ the controller.
 {{- end }}
 
 {{/*
+image prints the container image reference. A tag with the sha256: prefix is a
+digest. The Deployment and the CA check Job use the same image.
+*/}}
+{{- define "pod-certificate-signer.image" -}}
+{{- if hasPrefix "sha256:" .Values.image.tag -}}
+{{- printf "%s@%s" .Values.image.repository .Values.image.tag -}}
+{{- else -}}
+{{- printf "%s:%s" .Values.image.repository (.Values.image.tag | default .Chart.AppVersion) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+caVolumeMounts prints the volumeMounts block of the container that reads the
+CA files: the read-only CA mount for secretRef, then the volumeMounts value.
+It prints nothing when both are absent. The Deployment and the CA check Job
+use it, so both read the CA files at the same paths.
+*/}}
+{{- define "pod-certificate-signer.caVolumeMounts" -}}
+{{- if or (eq .Values.signer.ca.source "secretRef") .Values.volumeMounts }}
+volumeMounts:
+  {{- if eq .Values.signer.ca.source "secretRef" }}
+  - name: signing-ca
+    mountPath: {{ .Values.signer.ca.secretRef.mountPath }}
+    readOnly: true
+  {{- end }}
+  {{- with .Values.volumeMounts }}
+  {{- toYaml . | nindent 2 }}
+  {{- end }}
+{{- end }}
+{{- end }}
+
+{{/*
+caVolumes prints the volumes block of the pod that reads the CA files: the
+Secret volume for secretRef, with only the CA certificate and key, then the
+volumes value. It prints nothing when both are absent.
+*/}}
+{{- define "pod-certificate-signer.caVolumes" -}}
+{{- if or (eq .Values.signer.ca.source "secretRef") .Values.volumes }}
+volumes:
+  {{- if eq .Values.signer.ca.source "secretRef" }}
+  - name: signing-ca
+    secret:
+      secretName: {{ .Values.signer.ca.secretRef.name }}
+      optional: false
+      # Project only the CA cert and key, never any other secret keys.
+      items:
+        - key: {{ .Values.signer.ca.secretRef.certKey }}
+          path: {{ .Values.signer.ca.secretRef.certKey }}
+        - key: {{ .Values.signer.ca.secretRef.keyKey }}
+          path: {{ .Values.signer.ca.secretRef.keyKey }}
+  {{- end }}
+  {{- with .Values.volumes }}
+  {{- toYaml . | nindent 2 }}
+  {{- end }}
+{{- end }}
+{{- end }}
+
+{{/*
 Create the name of the service account to use
 */}}
 {{- define "pod-certificate-signer.serviceAccountName" -}}
