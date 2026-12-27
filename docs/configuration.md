@@ -1219,14 +1219,63 @@ Do this check before you upgrade to the release with this change, and before
 each CA rotation. The signer checks every certificate in `tls.crt`, not only
 the first one. `openssl x509` shows only the first certificate of a file.
 
-1. Read `tls.crt` from the Secret:
+1. Read `tls.crt` and `tls.key` from the Secret into a private directory:
 
    ```sh
+   mkdir -m 700 ca-check && cd ca-check
    kubectl -n pcs-system get secret podcertificate-signer-ca \
      -o jsonpath='{.data.tls\.crt}' | base64 -d > tls.crt
+   kubectl -n pcs-system get secret podcertificate-signer-ca \
+     -o jsonpath='{.data.tls\.key}' | base64 -d > tls.key
    ```
 
-2. Show each certificate. Each block must print without an error:
+2. Run the check mode of the signer image of the release that you upgrade to.
+   `--check-ca` runs the load code of the signer startup on the two files,
+   prints the result and exits. It needs no cluster and no network:
+
+   ```sh
+   docker run --rm --network none --user "$(id -u):$(id -g)" \
+     -v "$PWD:/ca:ro" ghcr.io/rafpe/pod-certificate-signer:<version> \
+     --check-ca --ca-cert-path=/ca/tls.crt --ca-key-path=/ca/tls.key
+   ```
+
+   The exit code is 0 when the signer accepts the files and 1 when it refuses
+   them. On success, the check prints one line for each certificate with its
+   subject and `notAfter`, the earliest expiry and the remaining time. It
+   prints a warning, and still exits 0, when the earliest expiry is less than
+   24 hours away. On failure, it prints the error that the signer logs at
+   startup, for example:
+
+   ```text
+   result: the signer refuses the CA files: load CA from /ca/tls.crt and /ca/tls.key: chain certificate 1 (CN=intermediate): has expired
+   ```
+
+   The check prints no key material. Delete the `ca-check` directory after the
+   check, because it holds the private key.
+
+3. If you have the root, verify the whole path. The command must print
+   `tls.crt: OK`:
+
+   ```sh
+   openssl verify -CAfile root.pem -untrusted tls.crt tls.crt
+   ```
+
+   The check mode and the signer do not check path length, name constraints
+   or certificate policies (ADR-0012). `openssl verify` checks them, so do
+   this step even when the check mode accepts the files.
+
+4. Correct `tls.crt` before the rollout. Renew an expired issuer. Remove a
+   certificate that is not in the issuer chain of the signing CA, and remove a
+   repeated certificate.
+
+With Helm, `signer.ca.preUpgradeCheck.enabled: true` runs the same check as a
+`pre-upgrade` hook Job with the new image. A refused file then stops
+`helm upgrade` before the Deployment changes. The hook is off by default. See
+[Check the CA before an upgrade](../charts/pod-certificate-signer/README.md#check-the-ca-before-an-upgrade).
+
+Without the signer image, check each certificate with `openssl`:
+
+1. Show each certificate. Each block must print without an error:
 
    ```sh
    awk '/-----BEGIN/{n++} n{print > ("cert-" n ".pem")}' tls.crt
@@ -1236,22 +1285,22 @@ the first one. `openssl x509` shows only the first certificate of a file.
    done
    ```
 
-3. Check the output:
+2. Check the output:
    - The `issuer` of each certificate is the `subject` of the next one.
    - No certificate appears twice, and nothing follows a self-signed root
      (`subject` equal to `issuer`).
    - No `notAfter` (`enddate`) is in the past, and no `notBefore`
      (`startdate`) is in the future.
-4. If you have the root, verify the whole path. The command must print
-   `tls.crt: OK`:
+3. Make sure that the key matches the first certificate. The two commands
+   must print the same digest:
 
    ```sh
-   openssl verify -CAfile root.pem -untrusted tls.crt tls.crt
+   openssl x509 -in cert-1.pem -noout -pubkey | openssl sha256
+   openssl pkey -in tls.key -pubout | openssl sha256
    ```
 
-5. Correct `tls.crt` before the rollout. Renew an expired issuer. Remove a
-   certificate that is not in the issuer chain of the signing CA, and remove a
-   repeated certificate.
+These `openssl` steps do not cover every check of the signer, for example the
+size limit of the chain. The check mode does.
 
 Releases up to 3.2.1 read only the first certificate in `tls.crt`. They
 accepted a file with an expired intermediate or an unrelated certificate after

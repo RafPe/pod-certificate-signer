@@ -486,6 +486,32 @@ series to evaluate immediately.
 > The chart `appVersion` sets the image tag, so the two ship as a unit. A normal
 > `helm upgrade` to a released chart version keeps them aligned.
 
+### Upgrade from 3.2.1 or earlier: check tls.crt first
+
+The current release checks every certificate in `tls.crt`. Releases up to
+3.2.1 read only the first certificate. Thus a file that 3.2.1 accepts can stop
+every new pod of the rollout, for example a file with an expired intermediate.
+The old pods keep running with the default rolling update, but the rollout
+does not finish.
+
+1. Before the upgrade, run the check mode of the new image on the CA files, as
+   [Check every certificate in tls.crt](./configuration.md#check-every-certificate-in-tlscrt)
+   describes. Correct the files until the check exits with 0.
+2. Optionally set `signer.ca.preUpgradeCheck.enabled: true`. The chart then
+   runs the same check as a `pre-upgrade` hook Job with the new image. When the
+   check refuses the files, `helm upgrade` fails before it changes the
+   Deployment, and the 3.2.1 pods continue to sign. Read the reason with
+   `kubectl -n pcs-system logs job/pod-certificate-signer-ca-check`. The hook
+   is off by default, because Argo CD also runs it at the first install, when
+   the CA Secret can be absent. See
+   [Check the CA before an upgrade](../charts/pod-certificate-signer/README.md#check-the-ca-before-an-upgrade).
+3. If a rollout already stopped on a refused file, do not delete the old pods.
+   Correct the Secret, or run `helm rollback`. A new pod reads the corrected
+   file at its next restart.
+
+The check mode does not check path length, name constraints or certificate
+policies. Verify the path with `openssl verify` as well.
+
 ## Troubleshooting
 
 A pod that projects a `podCertificate` volume stays in `ContainerCreating`
