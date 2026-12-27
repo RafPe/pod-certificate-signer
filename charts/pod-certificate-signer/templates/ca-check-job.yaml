@@ -9,7 +9,8 @@ upgraded with --reuse-values from a chart without them renders no Job.
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: {{ include "pod-certificate-signer.fullname" . }}-ca-check
+  {{- /* fullname is up to 63 characters. Cut it so that the Job name and its job-name pod label stay within 63. */}}
+  name: {{ include "pod-certificate-signer.fullname" . | trunc 54 | trimSuffix "-" }}-ca-check
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "pod-certificate-signer.labels" . | nindent 4 }}
@@ -20,10 +21,18 @@ metadata:
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
 spec:
   backoffLimit: {{ dig "backoffLimit" 1 $check }}
-  activeDeadlineSeconds: {{ dig "activeDeadlineSeconds" 300 $check }}
+  activeDeadlineSeconds: {{ dig "activeDeadlineSeconds" 240 $check }}
   template:
     metadata:
+      {{- /* The pod annotations and labels of the Deployment, so that an injector or a CSI driver treats the Job pod as it treats the controller pods. */}}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       labels:
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
         {{- /* No app.kubernetes.io/name label: the Service, the PodDisruptionBudget and the NetworkPolicy select the controller pods by name and instance. */}}
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/managed-by: {{ .Release.Service }}
@@ -68,9 +77,11 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.affinity }}
+      {{- /* Only the node affinity. A pod anti-affinity against the controller pods could leave no node for the Job. */}}
+      {{- with dig "nodeAffinity" nil (.Values.affinity | default dict) }}
       affinity:
-        {{- toYaml . | nindent 8 }}
+        nodeAffinity:
+          {{- toYaml . | nindent 10 }}
       {{- end }}
       {{- with .Values.tolerations }}
       tolerations:

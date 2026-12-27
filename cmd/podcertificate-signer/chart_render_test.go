@@ -892,7 +892,7 @@ func checkCACheckJob(t *testing.T, d *appsv1.Deployment, job *batchv1.Job, backo
 	if job == nil {
 		t.Fatal("the chart renders no CA check Job")
 	}
-	if want := d.Name + "-ca-check"; job.Name != want {
+	if want := strings.TrimSuffix(d.Name[:min(len(d.Name), 54)], "-") + "-ca-check"; job.Name != want {
 		t.Errorf("Job name = %q, want %q", job.Name, want)
 	}
 	if job.Namespace != d.Namespace {
@@ -961,7 +961,6 @@ func checkCACheckJob(t *testing.T, d *appsv1.Deployment, job *batchv1.Job, backo
 		{"imagePullSecrets", pod.ImagePullSecrets, dpod.ImagePullSecrets},
 		{"nodeSelector", pod.NodeSelector, dpod.NodeSelector},
 		{"tolerations", pod.Tolerations, dpod.Tolerations},
-		{"affinity", pod.Affinity, dpod.Affinity},
 		{"volumes", pod.Volumes, dpod.Volumes},
 		{"volumeMounts", c.VolumeMounts, dc.VolumeMounts},
 	}
@@ -969,6 +968,13 @@ func checkCACheckJob(t *testing.T, d *appsv1.Deployment, job *batchv1.Job, backo
 		if !reflect.DeepEqual(s.got, s.want) {
 			t.Errorf("Job %s = %+v, want the Deployment value %+v", s.name, s.got, s.want)
 		}
+	}
+	var wantAffinity *corev1.Affinity
+	if dpod.Affinity != nil && dpod.Affinity.NodeAffinity != nil {
+		wantAffinity = &corev1.Affinity{NodeAffinity: dpod.Affinity.NodeAffinity}
+	}
+	if !reflect.DeepEqual(pod.Affinity, wantAffinity) {
+		t.Errorf("Job affinity = %+v, want only the node affinity of the Deployment %+v", pod.Affinity, wantAffinity)
 	}
 	if pod.SecurityContext == nil || c.SecurityContext == nil {
 		t.Errorf("Job has no security context: pod %v, container %v", pod.SecurityContext, c.SecurityContext)
@@ -1043,7 +1049,7 @@ func TestCACheckJobFile(t *testing.T) {
 		"volumeMounts[0].readOnly=true",
 	)
 	d, job := renderedObjects(t, out)
-	checkCACheckJob(t, d, job, 1, 300)
+	checkCACheckJob(t, d, job, 1, 240)
 
 	pod := job.Spec.Template.Spec
 	c := pod.Containers[0]
@@ -1083,5 +1089,44 @@ func TestCACheckValuesSchemaRejectsInvalidValues(t *testing.T) {
 				t.Errorf("helm template --set %s failed with %q, want a schema error that names %s", tc.value, out, tc.key)
 			}
 		})
+	}
+}
+
+// The Job pod gets the pod annotations, the pod labels and only the node
+// affinity of the Deployment. A pod anti-affinity against the controller pods
+// could leave no node for it. Its name stays within 63 characters, because it
+// becomes the job-name pod label.
+func TestCACheckJobPodMetadataAffinityAndName(t *testing.T) {
+	longName := strings.Repeat("a", 63)
+	out := renderChart(t,
+		caCheckKey+".enabled=true",
+		"fullnameOverride="+longName,
+		"podAnnotations.example\\.org/injector=off",
+		"podLabels.team=pki",
+		"affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].key=zone",
+		"affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].operator=Exists",
+		"affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution[0].topologyKey=kubernetes.io/hostname",
+		"affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution[0].labelSelector.matchLabels."+
+			"app\\.kubernetes\\.io/name=pod-certificate-signer",
+	)
+	d, job := renderedObjects(t, out)
+	checkCACheckJob(t, d, job, 1, 240)
+
+	if len(job.Name) > 63 {
+		t.Errorf("Job name %q has %d characters, more than 63", job.Name, len(job.Name))
+	}
+	meta := job.Spec.Template.ObjectMeta
+	if got := meta.Annotations["example.org/injector"]; got != "off" {
+		t.Errorf("Job pod annotation example.org/injector = %q, want off", got)
+	}
+	if got := meta.Labels["team"]; got != "pki" {
+		t.Errorf("Job pod label team = %q, want pki", got)
+	}
+	if _, ok := meta.Labels["app.kubernetes.io/name"]; ok {
+		t.Error("Job pod has the app.kubernetes.io/name label, so the controller selectors match it")
+	}
+	affinity := job.Spec.Template.Spec.Affinity
+	if affinity == nil || affinity.NodeAffinity == nil || affinity.PodAntiAffinity != nil {
+		t.Errorf("Job affinity = %+v, want only the node affinity", affinity)
 	}
 }

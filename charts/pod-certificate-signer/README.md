@@ -101,6 +101,19 @@ keeps its old CA. Read the reason in the Job log:
 kubectl logs -n <namespace> job/<fullname>-ca-check
 ```
 
+When the container did not start, the Job has no log. This happens, for
+example, with a missing Secret or an image that cannot be pulled. Read the
+reason in the pod events with
+`kubectl describe pod -n <namespace> -l job-name=<fullname>-ca-check`.
+
+The Job pod gets `podAnnotations`, `podLabels`, `nodeSelector`, `tolerations`
+and the `nodeAffinity` part of `affinity` from the Deployment. It does not get
+a pod anti-affinity, so that it can run on a node with a controller pod. It
+runs as the `default` service account of the namespace. A CSI driver that
+authenticates as the service account of the pod, for example a Secrets Store
+CSI provider, can refuse the mount for the `file` source. The Job then fails
+at `activeDeadlineSeconds`.
+
 The hook delete policy is `before-hook-creation,hook-succeeded`. Helm deletes a
 Job that succeeds. A failed Job and its pod stay until the next upgrade, so you
 can read the log. `backoffLimit` and `activeDeadlineSeconds` set the retries and
@@ -146,7 +159,7 @@ on the unknown flag, and the Job then stops every upgrade.
 | `signer.ca.secretRef.certKey` / `.keyKey` / `.mountPath` | The Secret keys that the chart projects, and their mount path. | `tls.crt` / `tls.key` / `/app/signer/ca` |
 | `signer.ca.file.certPath` / `.keyPath` | CA paths when `source=file`. You mount the files yourself. | `/app/signer/ca/tls.crt` / `/app/signer/ca/tls.key` |
 | `signer.ca.preUpgradeCheck.enabled` | Run a Helm `pre-upgrade` hook Job that checks the CA files with `--check-ca`. A refused file stops `helm upgrade` before the Deployment changes. Off by default, because Argo CD also runs the hook at the first install. See [Check the CA before an upgrade](#check-the-ca-before-an-upgrade). | `false` |
-| `signer.ca.preUpgradeCheck.backoffLimit` / `.activeDeadlineSeconds` | Retries and maximum run time in seconds of the CA check Job. | `1` / `300` |
+| `signer.ca.preUpgradeCheck.backoffLimit` / `.activeDeadlineSeconds` | Retries and maximum run time in seconds of the CA check Job. | `1` / `240` |
 | `signer.max_previous_ca_certs` | Number of previous CAs that the ClusterTrustBundle keeps across rotation. | `2` |
 | `signer.require_ca_history` | Refuse to start when the ClusterTrustBundle of the signer does not exist. When `false`, the controller starts with an empty previous-CA history. Disabled by default, because a first install has no bundle. Enable it after the first install. Then a deleted bundle cannot silently reset the retained history. | `false` |
 | `signer.enable_annotation_interpolation` | Allow `${...}` placeholders in configuration values, mostly in `cn`/`san`/`uris`. The signer compares a resolved value as it compares a literal value; see [Identity constraints](../../docs/configuration.md#what-the-signer-compares). The security gate is `signer.allow_unverified_identities`, not this flag. Set to `false` to deny all values that contain `${...}`. | `true` |

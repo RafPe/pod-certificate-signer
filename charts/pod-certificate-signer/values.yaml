@@ -92,8 +92,15 @@ signer:
     # --check-ca. The Job reads the same CA source as the Deployment. It has no
     # service account token and no RBAC. When the signer refuses the files, the
     # Job fails and `helm upgrade` stops before the Deployment changes. The Job
-    # log gives the reason. Helm keeps a failed Job until the next upgrade, and
-    # deletes a Job that succeeds.
+    # log gives the reason. When the container did not start, for example with
+    # a missing Secret, the pod events give it. Helm keeps a failed Job until
+    # the next upgrade, and deletes a Job that succeeds.
+    #
+    # The Job pod gets podAnnotations, podLabels, nodeSelector, tolerations and
+    # the nodeAffinity of affinity from the Deployment. It runs as the default
+    # service account of the namespace. A CSI driver that authenticates as the
+    # service account of the pod, as the Secrets Store CSI providers do, can
+    # refuse the mount. The Job then fails at activeDeadlineSeconds.
     #
     # Off by default. Argo CD maps helm.sh/hook: pre-upgrade to PreSync, and
     # runs PreSync hooks on every sync, the first install included. At the
@@ -104,8 +111,9 @@ signer:
       enabled: false
       # Number of retries of the Job before Helm marks the hook as failed.
       backoffLimit: 1
-      # Maximum run time of the Job in seconds.
-      activeDeadlineSeconds: 300
+      # Maximum run time of the Job in seconds. Keep it below the --timeout of
+      # helm upgrade (5m by default), so that Helm reports the failed Job.
+      activeDeadlineSeconds: 240
 
   # Signer name. Required. There is no default, so set it explicitly
   # (e.g. --set signer.name=example.org/signer). With an empty value, the
