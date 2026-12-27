@@ -148,7 +148,7 @@ func authorizeMetricsScrapes() {
 	Eventually(func(g Gomega) {
 		cmd := exec.Command("kubectl", "get", "pod", metricsScraperPod, "-n", namespace,
 			"-o", "jsonpath={.status.phase}")
-		phase, err := utils.Run(cmd)
+		phase, err := utils.RunStdout(cmd)
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(phase).To(Equal("Running"), "the metrics scraper pod is not running yet")
 	}).Should(Succeed())
@@ -156,11 +156,12 @@ func authorizeMetricsScrapes() {
 
 // scrapeControllerMetrics returns the exposition body from the controller pod's
 // metrics endpoint, read through the scraper pod's projected ServiceAccount
-// token.
+// token. It reads standard output only, so a kubectl warning does not end up
+// in the pod IP or in the body.
 func scrapeControllerMetrics(g Gomega) string {
 	cmd := exec.Command("kubectl", "get", "pod", controllerPodName, "-n", namespace,
 		"-o", "jsonpath={.status.podIP}")
-	podIP, err := utils.Run(cmd)
+	podIP, err := utils.RunStdout(cmd)
 	g.Expect(err).NotTo(HaveOccurred(), "Failed to read the controller pod IP")
 	g.Expect(podIP).NotTo(BeEmpty(), "the controller pod has no IP yet")
 
@@ -171,7 +172,7 @@ func scrapeControllerMetrics(g Gomega) string {
 		"curl -fsk -H \"Authorization: Bearer $(cat /var/run/secrets/kubernetes.io/serviceaccount/token)\" https://%s:9090/metrics",
 		podIP)
 	cmd = exec.Command("kubectl", "exec", metricsScraperPod, "-n", namespace, "--", "/bin/sh", "-c", script)
-	body, err := utils.Run(cmd)
+	body, err := utils.RunStdout(cmd)
 	g.Expect(err).NotTo(HaveOccurred(), "Failed to scrape the controller metrics endpoint")
 	g.Expect(body).To(ContainSubstring("podcertificatesigner_"),
 		"the scrape returned no signer metrics at all: %s", body)
