@@ -234,6 +234,43 @@ The controller serves two endpoints (default port `:8081`):
 A replica that fails readiness leaves the Service endpoints. Readiness does
 not release the leader Lease.
 
+### A refused `tls.crt` is harmless until a restart
+
+A running replica keeps the last good CA when a reload fails. A new process
+reads the files at startup and has no last good CA. Thus a refused `tls.crt`
+or `tls.key` causes no outage until the signer restarts. This sequence
+follows when nobody corrects the Secret:
+
+1. **The running replicas continue to sign.** Each replica reloads the CA
+   after a file event and every 60 seconds. A failed reload keeps the last
+   good CA. The leader continues to sign and to publish with it.
+2. **Each replica fails readiness after about 10 minutes.** Each replica
+   counts its own failed attempts. The `certificate-authority` check fails
+   when the replica has 3 consecutive failed attempts and its first failure
+   is at least 10 minutes old. The periodic reload alone makes 10 attempts in
+   10 minutes, so the 10 minutes decide. The leader keeps the Lease and
+   continues to sign.
+3. **A node drain can then evict every replica.** The chart sets
+   `unhealthyPodEvictionPolicy: AlwaysAllow` on the PodDisruptionBudget. A pod
+   that is not Ready does not count as healthy. Thus `minAvailable: 1` does
+   not protect it, and the drain evicts it.
+4. **A new pod stops at startup.** It reads the refused file, logs the error
+   `create certificate authority: load CA from ...` and exits with code 1.
+   Kubelet restarts the container, and the pod goes into `CrashLoopBackOff`.
+   A restart of the container in a running pod has the same result.
+5. **With no running pod, the signer stops.** Nothing signs requests and
+   nothing publishes the `ClusterTrustBundle`. New pods that project a
+   `podCertificate` volume stay in `ContainerCreating`. Kubelet cannot
+   refresh the certificates of running pods, so they expire at the end of
+   their lifetime.
+6. **The threshold alerts go silent.** The `podcertificatesigner_ca_*` series
+   disappear with the last pod. The threshold expressions in
+   [Metrics](#metrics) then return no data and do not fire. The `absent()`
+   expression in [Metrics](#metrics) detects this state.
+
+While reloads fail, do not restart, drain or roll out the signer. Follow
+**CA failures** in [Troubleshooting](#troubleshooting).
+
 To see the result of each check:
 
 1. Forward the probe port of one replica:
@@ -343,6 +380,40 @@ increase(podcertificatesigner_clustertrustbundle_publish_attempts_total{result="
 increase(podcertificatesigner_ca_reload_attempts_total{result="changed"}[1h]) > 0
 ```
 
+The threshold expressions above need at least one running signer pod. With no
+running pod, the `podcertificatesigner_ca_*` series disappear. The expressions
+then return no data and do not fire (see
+[A refused `tls.crt` is harmless until a restart](#a-refused-tlscrt-is-harmless-until-a-restart)).
+This expression fires when no signer exports the CA series:
+
+```promql
+absent(podcertificatesigner_ca_expiration_timestamp_seconds)   # for: 5m
+```
+
+- It detects that no signer pod exports metrics. For example, every replica
+  stops at startup because the CA files are refused.
+- It also fires when Prometheus cannot scrape any signer pod, for example
+  after a change to the metrics endpoint or its authentication.
+- It does not detect one crashing pod next to a running pod. For example, in
+  a rollout the new pod stops at startup, but an old pod still exports the
+  series.
+- It does not fire for a replica that is not Ready, if your scrape
+  configuration also scrapes pods that are not Ready.
+- If one Prometheus scrapes more than one signer, add a label matcher for each
+  signer, for example `namespace`. Otherwise one running signer hides the
+  absence of the others.
+
+This expression detects the crashing pod next to a running pod. It needs
+kube-state-metrics and its metric `kube_pod_container_status_waiting_reason`,
+with the `namespace` and `container` labels of the signer pod:
+
+```promql
+max_over_time(kube_pod_container_status_waiting_reason{namespace="pcs-system", container="pod-certificate-signer", reason="CrashLoopBackOff"}[5m]) >= 1   # for: 10m
+```
+
+It fires for every startup failure, not only for refused CA files. The log of
+the previous container names the error.
+
 Two facts help when you read these metrics:
 
 - `ca_reload_attempts_total` counts *attempts*. A reload after a file event
@@ -435,6 +506,48 @@ ignores requests for other signer names and writes no condition on them.
 
 **CA failures.** A CA that is not valid fails each reload, but the signer keeps
 the last good CA.
+
+> [!WARNING]
+> **While reloads fail, do not restart, drain or roll out the signer.** A
+> running replica signs with the last good CA. A new pod reads the refused
+> files and stops at startup. After 10 minutes of failures, no replica is
+> Ready, and a node drain can evict all of them. First correct the Secret, or
+> restore the last good Secret. Then make sure that the reload succeeds (step
+> 7 below). See
+> [A refused `tls.crt` is harmless until a restart](#a-refused-tlscrt-is-harmless-until-a-restart).
+
+Before you apply corrected files, check them with the `--check-ca` mode of the
+signer binary. It runs the startup load code on the files, prints the result
+and exits with code 0 when the signer accepts them.
+
+Use these commands to see the state. The names are the chart defaults:
+
+```sh
+# Readiness of each replica. 0/1 on every pod means that reloads failed on
+# every replica for at least 10 minutes.
+kubectl -n pcs-system get pods -l app.kubernetes.io/name=pod-certificate-signer
+
+# The reload error on each replica, with the pod name.
+kubectl -n pcs-system logs -l app.kubernetes.io/name=pod-certificate-signer \
+  --prefix --tail=-1 --since=15m | grep 'failed to reload CA certificate'
+
+# The startup error of a pod in CrashLoopBackOff.
+kubectl -n pcs-system logs <pod> --previous | grep 'create certificate authority'
+
+# The PodDisruptionBudget. With AlwaysAllow, a drain evicts a pod that is not
+# Ready, also when the budget allows no disruptions.
+kubectl -n pcs-system get pdb pod-certificate-signer \
+  -o jsonpath='{.spec.unhealthyPodEvictionPolicy} healthy={.status.currentHealthy}{"\n"}'
+```
+
+```promql
+# Consecutive failed reload attempts on each replica. 0 means that the last
+# reload succeeded.
+podcertificatesigner_ca_reload_consecutive_failures
+
+# Failed reload attempts in the last 15 minutes.
+increase(podcertificatesigner_ca_reload_attempts_total{result="failed"}[15m])
+```
 
 1. Search the controller logs for
    `failed to reload CA certificate; retaining the last-good CA`.
