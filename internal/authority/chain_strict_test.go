@@ -394,8 +394,9 @@ func (s *countingSigner) Sign(r io.Reader, digest []byte, opts crypto.SignerOpts
 }
 
 // Sign refuses a chain that, with the leaf, is larger than
-// status.certificateChain allows. The error is terminal, so the controller
-// records one failure and does not sign the request again.
+// status.certificateChain allows. The error is terminal, so the oversized
+// status causes no retry loop. The controller tests in
+// oversize_signature_count_test.go count the signatures.
 func TestSignRefusesAChainOverTheSizeLimit(t *testing.T) {
 	pki := newThreeLevel(t)
 	dir := t.TempDir()

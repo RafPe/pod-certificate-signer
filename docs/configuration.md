@@ -1096,6 +1096,10 @@ directly.
   -zap-* ...                  Standard zap logging flags (encoder, level, time encoding).
 ```
 
+Exit code 0 of `-check-ca` means that the signer accepts the files. It does
+not show that the chain covers the requested certificate lifetimes. See
+[Check every certificate in tls.crt](#check-every-certificate-in-tlscrt).
+
 The `-audit-*` flags configure the issuance audit record. The chart sets them
 from the `audit` values. See [Auditing](auditing.md).
 
@@ -1160,6 +1164,12 @@ CA change too. The signer refuses the files in these cases:
 - The first certificate in `tls.crt` does not match `tls.key`.
 - A PEM block in `tls.crt` is damaged or incomplete, for example a block with
   bad base64 or without its `END` line. Text between blocks is allowed.
+- A PEM block in `tls.crt` has the label `X509 CERTIFICATE` or
+  `TRUSTED CERTIFICATE`. Each certificate must have the label `CERTIFICATE`.
+  OpenSSL reads the other two labels as certificates, but releases up to 3.2.1
+  skipped them, so an issuer could disappear from the chain. The error names
+  the block number and the label. Other blocks are ignored as in 3.2.1, for
+  example a private key in a combined file.
 - `tls.crt` or `tls.key` is larger than 256 KiB, or more than 8 certificates
   follow the signing CA.
 - A certificate does not name the certificate after it as its issuer, or is
@@ -1184,7 +1194,11 @@ CA and chain and records a failed reload. Sign also checks each link of the
 chain that it returns, and the size of the chain with the leaf. A broken link,
 or a chain larger than 102,400 bytes, fails the request with `SigningFailed`.
 The signer then also writes a `failed` audit record, when auditing is enabled
-and the `Failed` status write succeeded. It does not sign the request again.
+and the `Failed` status write succeeded. Sign returns this error before the
+controller writes the status, so the oversized status itself does not cause a
+retry loop. Sign creates the leaf before the size check. Thus a stale read of
+the request or a failed status write can still make the controller sign the
+request again.
 
 A leaf `notAfter` is never later than the earliest `notAfter` in `tls.crt`.
 That certificate can be the signing CA, an intermediate, or the root. A
@@ -1254,18 +1268,70 @@ the first one. `openssl x509` shows only the first certificate of a file.
    The check prints no key material. Delete the `ca-check` directory after the
    check, because it holds the private key.
 
-3. If you have the root, verify the whole path. The command must print
-   `tls.crt: OK`:
+3. Compare the earliest expiry that the check prints with the longest
+   requested lifetime plus the time of the rollout. The requested lifetime is
+   the `duration` annotation (default `24h`), limited by the
+   `maxExpirationSeconds` of the request. Exit code 0 does not show that the
+   chain covers this time. When the earliest expiry is sooner, the signer
+   does not issue such a request. The request requeues with `CASignerUnusable`
+   and gets no condition. Renew the certificate with the earliest expiry
+   first.
+
+4. If you have the root, verify the path of the signing CA. The command must
+   print `tls.crt: OK`:
 
    ```sh
    openssl verify -CAfile root.pem -untrusted tls.crt tls.crt
    ```
 
-   The check mode and the signer do not check path length, name constraints
-   or certificate policies (ADR-0012). `openssl verify` checks them, so do
-   this step even when the check mode accepts the files.
+   This command checks the signing CA only. The signing CA is its target, so
+   the path has one CA less than the path of a leaf, and it has no workload
+   SANs. It prints `OK` for a chain whose intermediate has path length 0, or
+   whose name constraints exclude the SPIFFE trust domain. Every leaf of such
+   a chain fails at a verifier that trusts only the root.
 
-4. Correct `tls.crt` before the rollout. Renew an expired issuer. Remove a
+5. Verify a workload certificate against the root. The command must print
+   `leaf.pem: OK`:
+
+   ```sh
+   openssl verify -CAfile root.pem -untrusted tls.crt leaf.pem
+   ```
+
+   `leaf.pem` must have the SANs that the signer issues for your workloads,
+   for example the SPIFFE ID of the trust domain. Use one of these sources:
+
+   - A certificate that the running signer issued. Take the first certificate
+     from the credential bundle of a pod. The bundle also holds the private
+     key, so do not copy the whole file:
+
+     ```sh
+     kubectl exec <pod> -- cat /var/run/x509/credentialbundle.pem \
+       | openssl x509 > leaf.pem
+     ```
+
+   - A test leaf that you sign with the signing CA key. Replace the SPIFFE ID
+     with the ID of a workload. Add `DNS:` entries to `subjectAltName` when
+     your workloads get DNS SANs:
+
+     ```sh
+     openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out leaf.key
+     openssl req -new -key leaf.key -subj /CN=chain-check -out leaf.csr
+     printf '%s\n' \
+       'basicConstraints = critical, CA:FALSE' \
+       'keyUsage = critical, digitalSignature' \
+       'extendedKeyUsage = serverAuth, clientAuth' \
+       'subjectAltName = URI:spiffe://<trust-domain>/ns/<namespace>/sa/<service-account>' \
+       > leaf.ext
+     openssl x509 -req -in leaf.csr -CA tls.crt -CAkey tls.key -set_serial 1 \
+       -days 1 -extfile leaf.ext -out leaf.pem
+     ```
+
+   The check mode and the signer do not check path length, name constraints
+   or certificate policies (ADR-0012). `openssl verify` checks them for the
+   leaf, so do this step even when the check mode accepts the files. A path
+   length error is `error 25`, and an excluded name is `error 48`.
+
+6. Correct `tls.crt` before the rollout. Renew an expired issuer. Remove a
    certificate that is not in the issuer chain of the signing CA, and remove a
    repeated certificate.
 

@@ -106,6 +106,14 @@ example, with a missing Secret or an image that cannot be pulled. Read the
 reason in the pod events with
 `kubectl describe pod -n <namespace> -l job-name=<fullname>-ca-check`.
 
+A Job that succeeds does not show that the chain covers the requested
+certificate lifetimes. The new signer does not issue a request whose lifetime
+ends after the earliest expiry in `tls.crt`. The request then requeues with
+`CASignerUnusable`. Before the upgrade, compare the earliest expiry that
+`--check-ca` prints with the longest requested lifetime plus the time of the
+rollout. See
+[Check every certificate in tls.crt](../../docs/configuration.md#check-every-certificate-in-tlscrt).
+
 The Job pod gets `podAnnotations`, `podLabels`, `nodeSelector`, `tolerations`
 and the `nodeAffinity` part of `affinity` from the Deployment. It does not get
 a pod anti-affinity, so that it can run on a node with a controller pod. It

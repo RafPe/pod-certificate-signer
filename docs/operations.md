@@ -225,8 +225,10 @@ The controller serves two endpoints (default port `:8081`):
     watcher stops. It also fails when CA reloads fail persistently: **3**
     consecutive failed attempts, with the first failure at least **10
     minutes** ago. Both conditions must be true. A shorter failure keeps the
-    replica ready, because the replica keeps the last good CA and signing
-    continues.
+    replica ready, because the replica keeps the last good CA. A ready
+    replica does not show that the signer can issue every request. The
+    signer refuses a request whose lifetime ends after the earliest
+    `notAfter` of the last good CA.
   - **`clustertrustbundle`**: the check fails when the last publish failed
     after all retries. Only the leader publishes, so only the leader can fail
     this check. The next successful publish clears it.
@@ -241,16 +243,22 @@ To see the result of each check:
 2. In a second shell, run `curl -s 'http://localhost:8081/readyz?verbose'`.
 3. Check that each check shows `ok`.
 
-### A refused `tls.crt` is harmless until a restart
+### A refused `tls.crt` keeps the last good CA until a restart
 
 A running replica keeps the last good CA when a reload fails. A new process
 reads the files at startup and has no last good CA. Thus a refused `tls.crt`
-or `tls.key` causes no outage until the signer restarts. This sequence
-follows when nobody corrects the Secret:
+or `tls.key` stops every replica at its next restart. Issuance can also stop
+before a restart. The last good CA does not change while reloads fail, so its
+earliest `notAfter` comes closer. This sequence follows when nobody corrects
+the Secret:
 
 1. **The running replicas continue to sign.** Each replica reloads the CA
    after a file event and every 60 seconds. A failed reload keeps the last
-   good CA. The leader continues to sign and to publish with it.
+   good CA. The leader continues to sign and to publish with it. It signs a
+   request only while the remaining time of the earliest certificate in the
+   last good CA is longer than the requested lifetime. After that, the request
+   requeues with `CASignerUnusable` and gets no condition, also while
+   readiness passes. See [Remaining time of the last good CA](#remaining-time-of-the-last-good-ca).
 2. **Each replica fails readiness after about 10 minutes.** Each replica
    counts its own failed attempts. The `certificate-authority` check fails
    when the replica has 3 consecutive failed attempts and its first failure
@@ -277,6 +285,23 @@ follows when nobody corrects the Secret:
 
 While reloads fail, do not restart, drain or roll out the signer. Follow
 **CA failures** in [Troubleshooting](#troubleshooting).
+
+#### Remaining time of the last good CA
+
+The gauge `podcertificatesigner_ca_expiration_timestamp_seconds` reports the
+earliest `notAfter` of the CA that the replica holds. While reloads fail, this
+is the last good CA, not the refused file. This expression gives the remaining
+seconds on each replica:
+
+```promql
+podcertificatesigner_ca_expiration_timestamp_seconds - time()
+```
+
+When this value is shorter than the requested lifetime of a request, the
+signer does not issue that request. The requested lifetime is the `duration`
+annotation (default `24h`), limited by the `maxExpirationSeconds` of the
+request. Correct the Secret before the value is shorter than the longest
+lifetime that your workloads request.
 
 ## ClusterTrustBundle publication
 
@@ -383,7 +408,7 @@ increase(podcertificatesigner_ca_reload_attempts_total{result="changed"}[1h]) > 
 The threshold expressions above need at least one running signer pod. With no
 running pod, the `podcertificatesigner_ca_*` series disappear. The expressions
 then return no data and do not fire (see
-[A refused `tls.crt` is harmless until a restart](#a-refused-tlscrt-is-harmless-until-a-restart)).
+[A refused `tls.crt` keeps the last good CA until a restart](#a-refused-tlscrt-keeps-the-last-good-ca-until-a-restart)).
 This expression fires when no signer exports the CA series:
 
 ```promql
@@ -444,8 +469,10 @@ more useful. The dashed vertical lines are CA rotations, from
   its predecessor.
 - The requeue burst comes from a CA with a lifetime too short for the
   requested certificate lifetime.
-- Issuance never stops. A failed reload keeps the last good CA, so the signer
-  continues to sign while the reload loop is broken.
+- Issuance does not stop in this exercise. A failed reload keeps the last
+  good CA, so the signer continues to sign while the reload loop is broken.
+  The last good CA in the exercise had more time left than the requested
+  lifetime. With less time left, the requests requeue with `CASignerUnusable`.
 
 Each panel reads through a `datasource` dashboard variable, not a hard-coded
 datasource uid. Thus it uses your default Prometheus on import, and it shows a
@@ -471,7 +498,9 @@ Three series stay at zero on a healthy cluster. This is not a fault:
   [Key types](./configuration.md#key-types)). Without the gate, kube-apiserver
   refuses the pod at admission. That failure shows on the pod or its workload,
   not as a signer denial in this counter. A failed CA reload keeps the
-  last good CA, so signing does not fail because of the reload.
+  last good CA, so the reload does not cause `SigningFailed`. When the last
+  good CA cannot cover a requested lifetime, the request requeues with
+  `CASignerUnusable` instead.
 
 The signer exports all three as zero from the first scrape. They do not appear
 only at the first occurrence. Thus an alert such as `rate(...) > 0` has a
@@ -499,7 +528,16 @@ does not finish.
 1. Before the upgrade, run the check mode of the new image on the CA files, as
    [Check every certificate in tls.crt](./configuration.md#check-every-certificate-in-tlscrt)
    describes. Correct the files until the check exits with 0.
-2. Optionally set `signer.ca.preUpgradeCheck.enabled: true`. The chart then
+2. Compare the earliest expiry that the check prints with the longest
+   requested lifetime plus the time of the rollout. The requested lifetime is
+   the `duration` annotation (default `24h`), limited by the
+   `maxExpirationSeconds` of the request. Exit code 0 does not show that the
+   chain covers this time. When the earliest expiry is sooner, the new signer
+   requeues those requests with `CASignerUnusable`. Releases up to 3.2.1
+   bound the lifetime by the signing CA only, so an intermediate or a root
+   that expires first can stop issuance at the upgrade. Renew the limiting
+   certificate first.
+3. Optionally set `signer.ca.preUpgradeCheck.enabled: true`. The chart then
    runs the same check as a `pre-upgrade` hook Job with the new image. When the
    check refuses the files, `helm upgrade` fails before it changes the
    Deployment, and the 3.2.1 pods continue to sign. Read the reason with
@@ -508,12 +546,14 @@ does not finish.
    is off by default, because Argo CD also runs it at the first install, when
    the CA Secret can be absent. See
    [Check the CA before an upgrade](../charts/pod-certificate-signer/README.md#check-the-ca-before-an-upgrade).
-3. If a rollout already stopped on a refused file, do not delete the old pods.
+4. If a rollout already stopped on a refused file, do not delete the old pods.
    Correct the Secret, or run `helm rollback`. A new pod reads the corrected
    file at its next restart.
 
 The check mode does not check path length, name constraints or certificate
-policies. Verify the path with `openssl verify` as well.
+policies. Verify the path of a workload certificate with `openssl verify` as
+well. A check of the signing CA alone does not find these errors (see
+[Check every certificate in tls.crt](./configuration.md#check-every-certificate-in-tlscrt)).
 
 ## Troubleshooting
 
@@ -538,16 +578,19 @@ the last good CA.
 
 > [!WARNING]
 > **While reloads fail, do not restart, drain or roll out the signer.** A
-> running replica signs with the last good CA. A new pod reads the refused
-> files and stops at startup. After 10 minutes of failures, no replica is
-> Ready, and a node drain can evict all of them. First correct the Secret, or
-> restore the last good Secret. Then make sure that the reload succeeds (step
-> 7 below). See
-> [A refused `tls.crt` is harmless until a restart](#a-refused-tlscrt-is-harmless-until-a-restart).
+> running replica signs with the last good CA while the earliest `notAfter`
+> of that CA is later than the end of the requested lifetime. A new pod reads
+> the refused files and stops at startup. After 10 minutes of failures, no
+> replica is Ready, and a node drain can evict all of them. First correct the
+> Secret, or restore the last good Secret. Then make sure that the reload
+> succeeds (step 7 below). See
+> [A refused `tls.crt` keeps the last good CA until a restart](#a-refused-tlscrt-keeps-the-last-good-ca-until-a-restart).
 
 Before you apply corrected files, check them with the `--check-ca` mode of the
 signer binary. It runs the startup load code on the files, prints the result
-and exits with code 0 when the signer accepts them.
+and exits with code 0 when the signer accepts them. Exit code 0 does not show
+that the earliest expiry is later than the end of the longest requested
+lifetime. Compare the earliest expiry that the check prints with that time.
 
 Use these commands to see the state. The names are the chart defaults:
 

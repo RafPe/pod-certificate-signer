@@ -94,7 +94,11 @@ signer:
     # Job fails and `helm upgrade` stops before the Deployment changes. The Job
     # log gives the reason. When the container did not start, for example with
     # a missing Secret, the pod events give it. Helm keeps a failed Job until
-    # the next upgrade, and deletes a Job that succeeds.
+    # the next upgrade, and deletes a Job that succeeds. A Job that succeeds
+    # does not show that the chain covers the requested certificate lifetimes.
+    # Compare the earliest expiry that --check-ca prints with the longest
+    # requested lifetime plus the time of the rollout (docs/configuration.md,
+    # "Check every certificate in tls.crt").
     #
     # The Job pod gets podAnnotations, podLabels, nodeSelector, tolerations and
     # the nodeAffinity of affinity from the Deployment. It runs as the default

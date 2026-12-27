@@ -33,7 +33,9 @@ issuer chain of the signing CA. Code: `parseIssuerChain` and `Sign` in
 1. **Input.** The signer reads `tls.crt` and `tls.key` once per load, at most
    256 KiB each. Every PEM block must decode and be complete. `pem.Decode`
    skips a damaged block, so the signer counts the block markers to find one.
-   At most 8 certificates may follow the signing CA.
+   A block with the label `X509 CERTIFICATE` or `TRUSTED CERTIFICATE` is
+   refused. OpenSSL reads these labels as certificates, and Go skips them.
+   Other blocks are ignored. At most 8 certificates may follow the signing CA.
 2. **Order.** Each certificate must name the next one as its issuer
    (`RawIssuer` equal to the `RawSubject` of the next one) and be signed by
    it. A signature alone is not enough: two issuers can share a key, and a
@@ -64,7 +66,10 @@ issuer chain of the signing CA. Code: `parseIssuerChain` and `Sign` in
    controller treats that refusal as transient and signs again on each retry.
    So the signer refuses a CA and issuer chain that alone exceed the limit at
    load, and Sign refuses a chain with the leaf that exceeds it with a terminal
-   `SigningFailed`. The request fails once and is not signed again.
+   `SigningFailed`. Sign returns this error before the controller writes the
+   status, so the oversized status itself does not cause a retry loop. Sign
+   creates the leaf before the size check. Thus a stale read of the request or
+   a failed status write can still make the controller sign the request again.
 8. **Lifetime.** The leaf `notAfter` is not later than the earliest
    `notAfter` of all certificates in `tls.crt`, the root included. A request
    that would end later is refused with `ErrCASignerUnusable` and requeued.
@@ -80,9 +85,11 @@ The decision also adds two ways to find a refused file before a rollout:
 - **Check mode.** The flag `--check-ca` calls `authority.New` on the files of
   `--ca-cert-path` and `--ca-key-path`. This is the same load code as the
   startup. The mode prints each certificate and the result, and exits with 0
-  when the signer accepts the files and 1 when it refuses them. It does not
-  contact the Kubernetes API. Like the load, it does not check path length,
-  name constraints or policies.
+  when the signer accepts the files and 1 when it refuses them. Exit code 0
+  does not show that the chain covers the requested lifetimes. The mode prints
+  the earliest expiry for that comparison. It does not contact the Kubernetes
+  API. Like the load, it does not check path length, name constraints or
+  policies.
 - **Pre-upgrade hook.** The chart value `signer.ca.preUpgradeCheck.enabled`
   adds a Helm `pre-upgrade` Job that runs the check mode on the same CA files
   as the Deployment. A failed Job stops `helm upgrade` before the Deployment
@@ -105,14 +112,18 @@ The decision also adds two ways to find a refused file before a rollout:
   signer keeps its last good CA on a reload, but a new pod of the rollout has
   none. Operators must check every certificate in `tls.crt` before the
   rollout. The release is a major version for this reason.
-- **A refused file is harmless until a restart.** A running replica keeps the
-  last good CA on a reload. It reloads after each file event and every 60
-  seconds. When a replica has 3 consecutive failed attempts and its first
-  failure is at least 10 minutes old, its `/readyz` fails. Each replica
-  counts its own attempts, and each replica reads the same file. The chart's
-  PodDisruptionBudget has `unhealthyPodEvictionPolicy: AlwaysAllow`, and a pod
-  that is not Ready does not count as healthy. Thus a node drain can then
-  evict every replica. Each
+- **A refused file keeps the last good CA until a restart.** A running replica
+  keeps the last good CA on a reload. It reloads after each file event and
+  every 60 seconds. The last good CA does not change while reloads fail.
+  Issuance stops for a request when the remaining time of the earliest
+  certificate in that CA is shorter than the requested lifetime. The request
+  then requeues with `CASignerUnusable`, also while `/readyz` passes. The
+  expiry gauge shows the remaining time. When a replica has 3 consecutive
+  failed attempts and its first failure is at least 10 minutes old, its
+  `/readyz` fails. Each replica counts its own attempts, and each replica
+  reads the same file. The chart's PodDisruptionBudget has
+  `unhealthyPodEvictionPolicy: AlwaysAllow`, and a pod that is not Ready does
+  not count as healthy. Thus a node drain can then evict every replica. Each
   new pod reads the refused file and stops at startup. With no running pod,
   the `podcertificatesigner_ca_*` series disappear, and the threshold alerts
   in the operations guide return no data. The guide adds an `absent()` alert
@@ -167,5 +178,5 @@ The decision also adds two ways to find a refused file before a rollout:
 - Pull request: [#224](https://github.com/RafPe/pod-certificate-signer/pull/224).
 - Operator documentation: "Intermediate CAs" in
   [docs/configuration.md](../configuration.md#intermediate-cas).
-- Runbook: "A refused `tls.crt` is harmless until a restart" in
-  [docs/operations.md](../operations.md#a-refused-tlscrt-is-harmless-until-a-restart).
+- Runbook: "A refused `tls.crt` keeps the last good CA until a restart" in
+  [docs/operations.md](../operations.md#a-refused-tlscrt-keeps-the-last-good-ca-until-a-restart).

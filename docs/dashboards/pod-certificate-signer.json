@@ -107,7 +107,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "How many CA reload attempts in a row have failed. A failed reload retains the last-good CA, so signing keeps working - this is a warning, not an outage. Readiness fails only after 3 consecutive failures that have also lasted 10 minutes, A failed reload after a file event makes up to 5 attempts, so the streak can reach 3 within seconds. The periodic reload adds 1 per minute. An alert on >= 3 with for: 5m fires about 3 to 5 minutes before the replica leaves the Service.",
+      "description": "How many CA reload attempts in a row have failed. A failed reload retains the last-good CA, so signing continues while that CA covers the requested lifetime. The CA does not change, so its earliest expiry comes closer. A request with a longer lifetime requeues with CASignerUnusable, also while readiness passes. Readiness fails only after 3 consecutive failures that have also lasted 10 minutes, A failed reload after a file event makes up to 5 attempts, so the streak can reach 3 within seconds. The periodic reload adds 1 per minute. An alert on >= 3 with for: 5m fires about 3 to 5 minutes before the replica leaves the Service.",
       "fieldConfig": {
         "defaults": {
           "decimals": 0,

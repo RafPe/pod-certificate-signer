@@ -336,7 +336,7 @@ func defineIssuerChainTests() {
 			expectRootOnlyVerification(chain, pki.root.cert)
 		})
 
-		It("fails a request once when its chain is larger than status.certificateChain allows", Label(nightlyLabel), func() {
+		It("stores one failure for a request whose chain is larger than status.certificateChain allows", Label(nightlyLabel), func() {
 			By("rotating to an intermediate padded so that the chain fits only without a leaf")
 			now := time.Now()
 			notAfter := now.Add(50 * time.Hour)
