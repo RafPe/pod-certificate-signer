@@ -1,10 +1,12 @@
 ---
-status: proposed
-date: 2026-12-22
+status: accepted
+date: 2026-12-27
 decision-makers: RafPe
 ---
 
 # Return the issuer chain from `tls.crt`, and bound it by validity
+
+Status note: the maintainer accepted the decision on 2026-12-27.
 
 ## Context and Problem Statement
 
