@@ -1,0 +1,2 @@
+kind: Fixed
+body: 'A certificate chain larger than the 102,400 bytes that `status.certificateChain` allows now fails the request once with `SigningFailed`, instead of a new signature on each retry of the refused status write.'

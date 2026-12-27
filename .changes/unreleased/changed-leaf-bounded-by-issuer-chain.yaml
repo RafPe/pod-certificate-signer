@@ -1,0 +1,2 @@
+kind: Changed
+body: 'A leaf no longer outlives the earliest `notAfter` in `tls.crt`, the root included: a request with a longer lifetime requeues with `CASignerUnusable` until that certificate is renewed, and `ca_expiration_timestamp_seconds` reports that `notAfter`.'

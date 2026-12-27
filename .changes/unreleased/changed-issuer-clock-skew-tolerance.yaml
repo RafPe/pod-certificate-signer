@@ -1,0 +1,2 @@
+kind: Changed
+body: 'An issuer in `tls.crt` whose `notBefore` is less than 5 minutes in the future loads, the same tolerance as the signing CA, and verifiers reject its chains until that time, so rotate to a new issuer only after its `notBefore` has passed on the verifiers.'

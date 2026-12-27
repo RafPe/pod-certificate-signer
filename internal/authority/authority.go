@@ -6,7 +6,10 @@ package authority
 import (
 	"bytes"
 	"crypto"
+	"crypto/ecdsa"
 	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha1" //nolint:gosec // Recognises legacy roots, see checkSHA1SelfSignature.
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -14,7 +17,9 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
+	"os"
 	"slices"
 	"sync"
 	"time"
@@ -199,9 +204,26 @@ func (ca *CertificateAuthority) load() (bool, error) {
 		return fmt.Errorf("load CA from %s and %s: %w", ca.caCertFile, ca.caKeyFile, err)
 	}
 
-	keyPair, err := tls.LoadX509KeyPair(ca.caCertFile, ca.caKeyFile)
+	// Read each file once, so the bytes that are checked below are the bytes
+	// that become the CA, even if the file changes during the read.
+	certPEM, err := readFileLimited(ca.caCertFile, maxCAFileBytes)
 	if err != nil {
 		return false, wrap(fmt.Errorf("load key pair: %w", err))
+	}
+	keyPEM, err := readFileLimited(ca.caKeyFile, maxCAFileBytes)
+	if err != nil {
+		return false, wrap(fmt.Errorf("load key pair: %w", err))
+	}
+
+	keyPair, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return false, wrap(fmt.Errorf("load key pair: %w", err))
+	}
+
+	// tls.X509KeyPair skips a block that it cannot decode, so a damaged
+	// issuer would silently disappear from the chain.
+	if err := checkCertificatePEM(certPEM); err != nil {
+		return false, wrap(err)
 	}
 
 	caCert, err := x509.ParseCertificate(keyPair.Certificate[0])
@@ -270,24 +292,50 @@ func (ca *CertificateAuthority) load() (bool, error) {
 // parseIssuerChain parses the certificates that follow the CA certificate in
 // the certificate file and returns them without a trailing self-signed root.
 // The file holds the CA first and then its issuers, as cert-manager writes
-// tls.crt. Each certificate must be signed by the one after it, so a file
-// with a certificate out of order or from another hierarchy is refused rather
-// than published. Each certificate after the CA must also be valid at now,
-// with the clockSkewTolerance that the CA gets, because verifiers check the
-// validity of every certificate on the path, the root included. The root is
-// the trust anchor that verifiers already hold, so it is not sent; a CA that
-// is itself the root stays the only entry.
+// tls.crt. Each certificate must name the one after it as its issuer and be
+// signed by it, so a file with a certificate out of order or from another
+// hierarchy is refused rather than published. A certificate that repeats an
+// earlier one, a certificate after a self-signed root, more than
+// maxIssuerCertificates issuers, and a chain that alone fills
+// status.certificateChain are refused too. Each certificate after the CA must
+// also be valid at now, with the clockSkewTolerance that the CA gets, because
+// verifiers check the validity of every certificate on the path, the root
+// included. The root is the trust anchor that verifiers already hold, so it is
+// not sent. A CA that is itself the root stays the only entry.
+//
+// It does not check path length, name constraints or policies. A verifier
+// can still reject a chain that loads, see ADR-0012.
 //
 // It also returns the certificate in the file with the earliest NotAfter, the
 // CA included, so that Sign can bound the leaf lifetime by it. ADR-0012
 // records this decision.
 func parseIssuerChain(caCert *x509.Certificate, rest [][]byte, now time.Time) ([]*x509.Certificate, *x509.Certificate, error) {
+	if len(rest) > maxIssuerCertificates {
+		return nil, nil, fmt.Errorf("the certificate file holds %d certificates after the CA certificate, more than the limit of %d",
+			len(rest), maxIssuerCertificates)
+	}
+	if len(rest) > 0 && isSelfSigned(caCert) {
+		return nil, nil, fmt.Errorf("the CA certificate (%s) is self-signed, but %d certificates follow it in the certificate file",
+			caCert.Subject, len(rest))
+	}
+
+	seen := map[string]int{string(caCert.Raw): 0}
+	for i, der := range rest {
+		if first, ok := seen[string(der)]; ok {
+			return nil, nil, fmt.Errorf("chain certificate %d repeats chain certificate %d", i+1, first)
+		}
+		seen[string(der)] = i + 1
+	}
+
 	chain := make([]*x509.Certificate, 0, len(rest))
 	expiry := caCert
 	for i, der := range rest {
 		cert, err := x509.ParseCertificate(der)
 		if err != nil {
 			return nil, nil, fmt.Errorf("parse chain certificate %d: %w", i+1, err)
+		}
+		if i+1 < len(rest) && isSelfSigned(cert) {
+			return nil, nil, fmt.Errorf("chain certificate %d (%s) is a self-signed root, but certificates follow it", i+1, cert.Subject)
 		}
 		if err := validateValidityPeriod(cert, now); err != nil {
 			return nil, nil, fmt.Errorf("chain certificate %d (%s): %w", i+1, cert.Subject, err)
@@ -306,15 +354,101 @@ func parseIssuerChain(caCert *x509.Certificate, rest [][]byte, now time.Time) ([
 		chain = chain[:n-1]
 	}
 
+	// A leaf always adds to this, so material that already fills the limit
+	// can never be published. Refuse it here rather than on every request.
+	size := len(certificatePEM(caCert.Raw))
+	for _, cert := range chain {
+		size += len(certificatePEM(cert.Raw))
+	}
+	if err := checkCertificateChainSize(size); err != nil {
+		return nil, nil, fmt.Errorf("the CA certificate and its issuer chain: %w", err)
+	}
+
 	return chain, expiry, nil
 }
 
-// verifyChainLinks reports whether each certificate in chain is signed by the
-// certificate after it. It checks signatures and the issuer's CA constraints
-// only. It does not check validity periods or name constraints.
+// maxCAFileBytes bounds how much of the certificate file and of the key file
+// load reads. A chain that is larger cannot be published in
+// status.certificateChain anyway, so the bound only stops a wrong mount from
+// being read into memory and parsed.
+const maxCAFileBytes = 256 << 10
+
+// maxIssuerCertificates bounds how many certificates may follow the CA
+// certificate in the certificate file. Real hierarchies have one to three.
+const maxIssuerCertificates = 8
+
+// maxCertificateChainBytes is the largest status.certificateChain that the
+// Kubernetes API server accepts on a PodCertificateRequest, in bytes.
+const maxCertificateChainBytes = 100 * 1024
+
+// checkCertificateChainSize reports whether a PEM certificate chain of n bytes
+// fits in status.certificateChain.
+func checkCertificateChainSize(n int) error {
+	if n > maxCertificateChainBytes {
+		return fmt.Errorf("the PEM certificate chain is %d bytes, more than the %d bytes that status.certificateChain allows",
+			n, maxCertificateChainBytes)
+	}
+
+	return nil
+}
+
+// readFileLimited reads the file at path and fails if it holds more than
+// limit bytes.
+func readFileLimited(path string, limit int64) ([]byte, error) {
+	f, err := os.Open(path) //nolint:gosec // G304: the operator configures the CA file paths.
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("%s is larger than %d bytes", path, limit)
+	}
+
+	return data, nil
+}
+
+// checkCertificatePEM reports whether every PEM block in data decodes and is
+// complete. pem.Decode skips text that it cannot decode, including a block
+// with bad base64 or without an END line, so the check counts the BEGIN
+// markers in the text that each decoded block consumed: more than one means
+// that a block was skipped. Text between blocks, without a marker, is allowed.
+func checkCertificatePEM(data []byte) error {
+	begin, end := []byte("-----BEGIN"), []byte("-----END")
+	for n := 1; ; n++ {
+		block, rest := pem.Decode(data)
+		if block == nil {
+			if bytes.Contains(data, begin) || bytes.Contains(data, end) {
+				return fmt.Errorf("PEM block %d in the certificate file is damaged or incomplete", n)
+			}
+
+			return nil
+		}
+		consumed := data[:len(data)-len(rest)]
+		if bytes.Count(consumed, begin) != 1 || bytes.Count(consumed, end) != 1 {
+			return fmt.Errorf("PEM block %d in the certificate file is damaged or incomplete", n)
+		}
+		data = rest
+	}
+}
+
+// verifyChainLinks reports whether each certificate in chain names the
+// certificate after it as its issuer and is signed by it. A verifier finds the
+// issuer by name, so a signature alone is not enough: two certificates can
+// share a key. It checks the names, the signatures and the issuer's CA
+// constraints only. It does not check validity periods, path length or name
+// constraints.
 func verifyChainLinks(chain []*x509.Certificate) error {
 	for i := 0; i+1 < len(chain); i++ {
 		child, parent := chain[i], chain[i+1]
+		if !bytes.Equal(child.RawIssuer, parent.RawSubject) {
+			return fmt.Errorf("chain certificate %d (%s) names %s as its issuer, not chain certificate %d (%s)",
+				i, child.Subject, child.Issuer, i+1, parent.Subject)
+		}
 		if err := child.CheckSignatureFrom(parent); err != nil {
 			return fmt.Errorf("chain certificate %d (%s) is not signed by chain certificate %d (%s): %w",
 				i, child.Subject, i+1, parent.Subject, err)
@@ -324,10 +458,38 @@ func verifyChainLinks(chain []*x509.Certificate) error {
 	return nil
 }
 
-// isSelfSigned reports whether cert names itself as its issuer and carries a
-// signature made with its own key.
+// isSelfSigned reports whether cert is a root: it names itself as its issuer
+// and carries a signature made with its own key. A CA renewed under the same
+// name with a new key is not a root, because the old key signed it.
 func isSelfSigned(cert *x509.Certificate) bool {
-	return bytes.Equal(cert.RawSubject, cert.RawIssuer) && cert.CheckSignatureFrom(cert) == nil
+	if !bytes.Equal(cert.RawSubject, cert.RawIssuer) {
+		return false
+	}
+	err := cert.CheckSignatureFrom(cert)
+	var insecure x509.InsecureAlgorithmError
+	if errors.As(err, &insecure) {
+		return checkSHA1SelfSignature(cert)
+	}
+
+	return err == nil
+}
+
+// checkSHA1SelfSignature reports whether cert carries a SHA-1 signature made
+// with its own key. crypto/x509 refuses to check SHA-1 signatures, but older
+// roots still carry one. A verifier does not check the signature of its trust
+// anchor, so such a root is valid, and the signer must still recognise it to
+// leave it out of the chain.
+func checkSHA1SelfSignature(cert *x509.Certificate) bool {
+	digest := sha1.Sum(cert.RawTBSCertificate) //nolint:gosec // Identifies a legacy root; nothing is trusted on this check.
+	switch pub := cert.PublicKey.(type) {
+	case *ecdsa.PublicKey:
+		return cert.SignatureAlgorithm == x509.ECDSAWithSHA1 && ecdsa.VerifyASN1(pub, digest[:], cert.Signature)
+	case *rsa.PublicKey:
+		return cert.SignatureAlgorithm == x509.SHA1WithRSA &&
+			rsa.VerifyPKCS1v15(pub, crypto.SHA1, digest[:], cert.Signature) == nil
+	default:
+		return false
+	}
 }
 
 // clockSkewTolerance is how far ahead of the local clock a CA certificate's
@@ -432,6 +594,8 @@ func (ca *CertificateAuthority) normalizePreviousCAs() {
 //
 // Sign checks every link of the chain it returns, from the leaf to the last
 // issuer, and returns a terminal error instead of a chain with a broken link.
+// It also returns a terminal error when the PEM chain is larger than the
+// 102,400 bytes that status.certificateChain allows.
 //
 // Failures caused by the CA itself - none loaded, an expired signer, or a
 // cfg.Duration that does not fit inside the remaining validity of the CA and
@@ -523,6 +687,11 @@ func (ca *CertificateAuthority) Sign(cfg *podcertificate.Config) (*podcertificat
 	var chainPEM []byte
 	for _, cert := range emitted {
 		chainPEM = append(chainPEM, certificatePEM(cert.Raw)...)
+	}
+	// The API server refuses a larger status, and the controller would treat
+	// that as transient and sign again. This error is terminal instead.
+	if err := checkCertificateChainSize(len(chainPEM)); err != nil {
+		return nil, fmt.Errorf("refuse to emit the certificate chain for %s: %w", cfg.CommonName, err)
 	}
 
 	return &podcertificate.Certificate{

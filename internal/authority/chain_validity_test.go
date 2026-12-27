@@ -81,16 +81,42 @@ func TestLoadRefusesAnIssuerOutsideItsValidity(t *testing.T) {
 }
 
 // An issuer whose NotBefore lies inside clockSkewTolerance is accepted, the
-// same tolerance that the signing CA gets.
+// same tolerance that the signing CA gets. One minute past the tolerance it
+// is refused. A verifier without that tolerance rejects the chain until the
+// issuer becomes valid, so the release notes tell operators to wait.
 func TestLoadAcceptsAnIssuerWithinClockSkew(t *testing.T) {
-	now := time.Now()
-	root := newChainCA(t, "root.example.org", nil, nil)
-	intermediate := newChainCAValidFor(t, "intermediate.example.org", root, nil, now.Add(clockSkewTolerance/2), now.Add(48*time.Hour))
-	issuing := newChainCA(t, "issuing.example.org", intermediate, nil)
+	for name, tc := range map[string]struct {
+		startsIn time.Duration
+		accepted bool
+	}{
+		"4 minutes ahead": {startsIn: clockSkewTolerance - time.Minute, accepted: true},
+		"6 minutes ahead": {startsIn: clockSkewTolerance + time.Minute, accepted: false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			now := time.Now()
+			root := newChainCA(t, "root.example.org", nil, nil)
+			intermediate := newChainCAValidFor(t, "intermediate.example.org", root, nil, now.Add(tc.startsIn), now.Add(48*time.Hour))
+			issuing := newChainCA(t, "issuing.example.org", intermediate, nil)
 
-	certPath, keyPath := writeChainFiles(t, t.TempDir(), issuing.key, issuing.cert, intermediate.cert)
-	if _, err := New(certPath, keyPath); err != nil {
-		t.Fatalf("New refused an issuer inside the clock skew tolerance: %v", err)
+			certPath, keyPath := writeChainFiles(t, t.TempDir(), issuing.key, issuing.cert, intermediate.cert)
+			ca, err := New(certPath, keyPath)
+			if !tc.accepted {
+				if err == nil || !strings.Contains(err.Error(), "is not yet valid") {
+					t.Fatalf("New error = %v, want the issuer refused as not yet valid", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("New refused an issuer inside the clock skew tolerance: %v", err)
+			}
+			cert, err := ca.Sign(testConfig(t))
+			if err != nil {
+				t.Fatalf("Sign: %v", err)
+			}
+			if err := verifyWithRootOnly(parseChain(t, []byte(cert.CertificateChain)), root.cert); err == nil {
+				t.Fatal("a verifier accepted the chain before the issuer is valid; the test does not show the effect")
+			}
+		})
 	}
 }
 
@@ -183,8 +209,18 @@ func TestSignRefusesAfterAnIssuerExpires(t *testing.T) {
 
 		time.Sleep(150 * time.Minute)
 
-		if _, err := ca.Sign(testConfig(t)); !errors.Is(err, ErrCASignerUnusable) {
-			t.Fatalf("Sign after the intermediate can no longer cover the lifetime: err = %v, want ErrCASignerUnusable", err)
+		_, err = ca.Sign(testConfig(t))
+		if !errors.Is(err, ErrCASignerUnusable) || !strings.Contains(err.Error(), "exceeds the signer CA validity") {
+			t.Fatalf("Sign after the intermediate can no longer cover the lifetime: err = %v, want ErrCASignerUnusable for the lifetime", err)
+		}
+
+		// Past the NotAfter of the intermediate, no lifetime fits.
+		time.Sleep(32 * time.Minute)
+
+		_, err = ca.Sign(testConfig(t))
+		if !errors.Is(err, ErrCASignerUnusable) || !strings.Contains(err.Error(), "the signer has expired") ||
+			!strings.Contains(err.Error(), "intermediate.example.org") {
+			t.Fatalf("Sign after the intermediate expired: err = %v, want ErrCASignerUnusable naming the expired intermediate", err)
 		}
 	})
 }

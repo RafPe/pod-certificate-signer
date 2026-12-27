@@ -1,0 +1,2 @@
+kind: Changed
+body: 'Breaking: the signer checks every certificate in `tls.crt` and does not start with a file that releases up to 3.2.1 accept, for example with an expired intermediate, a certificate out of order, a repeated certificate or a damaged PEM block, so before the rollout check each certificate in `tls.crt` as "Check every certificate in tls.crt" in docs/configuration.md describes, then renew an expired issuer and remove a repeated or unrelated certificate.'
