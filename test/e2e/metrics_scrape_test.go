@@ -87,12 +87,14 @@ func authorizeMetricsScrapes() {
 
 	// The cleanup of an earlier container deletes the scraper pod without
 	// waiting. A create while that pod terminates fails with AlreadyExists.
+	// Only standard output counts: a kubectl warning on standard error must
+	// not keep the wait running after the pod is gone.
 	Eventually(func(g Gomega) {
 		cmd := exec.Command("kubectl", "get", "pod", metricsScraperPod, "-n", namespace,
 			"--ignore-not-found=true", "-o", "name")
-		out, err := utils.Run(cmd)
+		out, err := utils.RunStdout(cmd)
 		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(out).To(BeEmpty(), "the scraper pod of an earlier container still exists")
+		g.Expect(strings.TrimSpace(out)).To(BeEmpty(), "the scraper pod of an earlier container still exists")
 	}, 2*time.Minute, 2*time.Second).Should(Succeed())
 
 	cmd := exec.Command("kubectl", "create", "clusterrolebinding", metricsScrapeBinding,
@@ -100,9 +102,13 @@ func authorizeMetricsScrapes() {
 		"--serviceaccount", fmt.Sprintf("%s:%s", namespace, serviceAccountName))
 	_, err := utils.Run(cmd)
 	Expect(err).NotTo(HaveOccurred(), "Failed to authorize the metrics scrapes")
+	// A binding left behind makes the next create fail with AlreadyExists, so
+	// a failed delete fails the container that made it.
 	DeferCleanup(func() {
-		cmd := exec.Command("kubectl", "delete", "clusterrolebinding", metricsScrapeBinding, "--ignore-not-found=true")
-		_, _ = utils.Run(cmd)
+		cmd := exec.Command("kubectl", "delete", "clusterrolebinding", metricsScrapeBinding,
+			"--ignore-not-found=true", "--wait=true")
+		out, err := utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred(), "Failed to delete the metrics scrape binding: %s", out)
 	})
 
 	cmd = exec.Command("kubectl", "run", metricsScraperPod,
@@ -131,10 +137,12 @@ func authorizeMetricsScrapes() {
 		}`, metricsScraperLifetime, serviceAccountName))
 	_, err = utils.Run(cmd)
 	Expect(err).NotTo(HaveOccurred(), "Failed to create the metrics scraper pod")
+	// The next container waits for the pod to go, so this delete does not.
 	DeferCleanup(func() {
 		cmd := exec.Command("kubectl", "delete", "pod", metricsScraperPod, "-n", namespace,
 			"--ignore-not-found=true", "--wait=false")
-		_, _ = utils.Run(cmd)
+		out, err := utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred(), "Failed to delete the metrics scraper pod: %s", out)
 	})
 
 	Eventually(func(g Gomega) {
