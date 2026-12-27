@@ -9,8 +9,8 @@ upgraded with --reuse-values from a chart without them renders no Job.
 apiVersion: batch/v1
 kind: Job
 metadata:
-  {{- /* fullname is up to 63 characters. Cut it so that the Job name and its job-name pod label stay within 63. */}}
-  name: {{ include "pod-certificate-signer.fullname" . | trunc 54 | trimSuffix "-" }}-ca-check
+  {{- /* A long fullname gets a hash suffix, so that two releases in one namespace never share the Job name. */}}
+  name: {{ include "pod-certificate-signer.caCheckJobName" . }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "pod-certificate-signer.labels" . | nindent 4 }}

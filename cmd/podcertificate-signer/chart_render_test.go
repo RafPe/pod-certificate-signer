@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +20,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 
 	"github.com/rafpe/kubernetes-podcertificate-signer/internal/audit"
@@ -60,9 +63,15 @@ func helmCommand(t *testing.T, args ...string) *exec.Cmd {
 // render to fail.
 func renderChartResult(t *testing.T, values ...string) (string, error) {
 	t.Helper()
+	return renderReleaseResult(t, "test", values...)
+}
+
+// renderReleaseResult is renderChartResult with the given release name.
+func renderReleaseResult(t *testing.T, release string, values ...string) (string, error) {
+	t.Helper()
 	args := make([]string, 0, 11+2*len(values))
 	args = append(args,
-		"template", "test", chartDir(t),
+		"template", release, chartDir(t),
 		"--namespace", "pcs-system",
 		"--kube-version", "1.37.0",
 		// A CA source is required (the chart fails fast otherwise).
@@ -884,6 +893,18 @@ func TestCACheckJobOffByDefault(t *testing.T) {
 	}
 }
 
+// wantCACheckJobName returns the CA check Job name that the chart gives to the
+// full name fullname: "<fullname>-ca-check" up to 54 characters, otherwise
+// the first 45 characters, the first 8 hex digits of the SHA-256 hash of the
+// full name and "-ca-check".
+func wantCACheckJobName(fullname string) string {
+	if len(fullname) <= 54 {
+		return fullname + "-ca-check"
+	}
+	sum := sha256.Sum256([]byte(fullname))
+	return strings.TrimSuffix(fullname[:45], "-") + "-" + hex.EncodeToString(sum[:])[:8] + "-ca-check"
+}
+
 // checkCACheckJob checks the parts of the CA check Job that do not depend on
 // the CA source: the hook annotations, the Job limits, the arguments, and the
 // pod settings that it copies from the Deployment.
@@ -892,7 +913,7 @@ func checkCACheckJob(t *testing.T, d *appsv1.Deployment, job *batchv1.Job, backo
 	if job == nil {
 		t.Fatal("the chart renders no CA check Job")
 	}
-	if want := strings.TrimSuffix(d.Name[:min(len(d.Name), 54)], "-") + "-ca-check"; job.Name != want {
+	if want := wantCACheckJobName(d.Name); job.Name != want {
 		t.Errorf("Job name = %q, want %q", job.Name, want)
 	}
 	if job.Namespace != d.Namespace {
@@ -1128,5 +1149,49 @@ func TestCACheckJobPodMetadataAffinityAndName(t *testing.T) {
 	affinity := job.Spec.Template.Spec.Affinity
 	if affinity == nil || affinity.NodeAffinity == nil || affinity.PodAntiAffinity != nil {
 		t.Errorf("Job affinity = %+v, want only the node affinity", affinity)
+	}
+}
+
+// Two releases in one namespace whose full names share the first 54
+// characters get different CA check Job names. Otherwise the
+// before-hook-creation policy of one release deletes the Job of the other.
+// Each name is a DNS-1123 label of at most 63 characters, because it becomes
+// the job-name pod label.
+func TestCACheckJobNameUniquePerRelease(t *testing.T) {
+	releases := []string{
+		"production-region-eu-platform-service-mesh-signer",
+		"production-region-eu-platform-service-mesh-signer-pod",
+	}
+	names := make([]string, 0, len(releases))
+	for _, release := range releases {
+		out, err := renderReleaseResult(t, release, caCheckKey+".enabled=true")
+		if err != nil {
+			t.Fatalf("helm template %s failed: %v\n%s", release, err, out)
+		}
+		d, job := renderedObjects(t, out)
+		checkCACheckJob(t, d, job, 1, 240)
+		if len(job.Name) > 63 {
+			t.Errorf("release %s: Job name %q has %d characters, more than 63", release, job.Name, len(job.Name))
+		}
+		if errs := validation.IsDNS1123Label(job.Name); len(errs) > 0 {
+			t.Errorf("release %s: Job name %q is not a DNS-1123 label: %v", release, job.Name, errs)
+		}
+		names = append(names, job.Name)
+	}
+	if names[0] == names[1] {
+		t.Errorf("releases %q and %q render the same Job name %q", releases[0], releases[1], names[0])
+	}
+}
+
+// A full name of up to 54 characters gives the Job name "<fullname>-ca-check"
+// without a hash.
+func TestCACheckJobNameShortFullname(t *testing.T) {
+	out := renderChart(t, caCheckKey+".enabled=true")
+	_, job := renderedObjects(t, out)
+	if job == nil {
+		t.Fatal("the chart renders no CA check Job")
+	}
+	if want := "test-pod-certificate-signer-ca-check"; job.Name != want {
+		t.Errorf("Job name = %q, want %q", job.Name, want)
 	}
 }

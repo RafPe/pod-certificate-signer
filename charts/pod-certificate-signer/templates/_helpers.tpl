@@ -89,6 +89,23 @@ the controller.
 {{- end }}
 
 {{/*
+caCheckJobName prints the name of the CA check Job. A full name of up to 54
+characters gives "<fullname>-ca-check". A longer full name is cut to 45
+characters and gets the first 8 hex digits of its SHA-256 hash. Two releases
+with a common 54-character prefix then get different Job names, and the
+before-hook-creation policy of one release cannot delete the Job of the other.
+The name stays within 63 characters, because it becomes the job-name pod label.
+*/}}
+{{- define "pod-certificate-signer.caCheckJobName" -}}
+{{- $full := include "pod-certificate-signer.fullname" . -}}
+{{- if le (len $full) 54 -}}
+{{- printf "%s-ca-check" $full -}}
+{{- else -}}
+{{- printf "%s-%s-ca-check" ($full | trunc 45 | trimSuffix "-") ($full | sha256sum | trunc 8) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 image prints the container image reference. A tag with the sha256: prefix is a
 digest. The Deployment and the CA check Job use the same image.
 */}}
