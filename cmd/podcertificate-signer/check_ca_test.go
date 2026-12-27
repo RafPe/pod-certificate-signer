@@ -161,6 +161,22 @@ func checkCases(t *testing.T, now time.Time) []checkCase {
 	mismatch := newCheckFixture(t, root.key, issuing.cert, intermediate.cert, root.cert)
 	mismatchCert, mismatchKey := mismatch.write(t)
 
+	// OpenSSL reads these labels as certificates. Go skips them, so without
+	// the check the intermediate would disappear from the chain unnoticed.
+	relabeled := func(label string) (string, string) {
+		f := newCheckFixture(t, issuing.key, issuing.cert)
+		f.certPEM = append(f.certPEM, pem.EncodeToMemory(&pem.Block{Type: label, Bytes: intermediate.cert.Raw})...)
+		return f.write(t)
+	}
+	x509LabelCert, x509LabelKey := relabeled("X509 CERTIFICATE")
+	trustedLabelCert, trustedLabelKey := relabeled("TRUSTED CERTIFICATE")
+
+	// A combined file: the key after the certificates. 3.2.1 accepted it and
+	// no certificate is lost, so the check accepts it too.
+	combined := newCheckFixture(t, issuing.key, issuing.cert, intermediate.cert, root.cert)
+	combined.certPEM = append(combined.certPEM, combined.keyPEM...)
+	combinedCert, combinedKey := combined.write(t)
+
 	missingDir := t.TempDir()
 
 	return []checkCase{
@@ -213,6 +229,24 @@ func checkCases(t *testing.T, now time.Time) []checkCase {
 		{
 			name: "damaged PEM block", certPath: damagedCert, keyPath: damagedKey, key: damaged,
 			wantErr: "PEM block 4 in the certificate file is damaged or incomplete",
+		},
+		{
+			name: "X509 CERTIFICATE label", certPath: x509LabelCert, keyPath: x509LabelKey,
+			wantErr: `PEM block 2 in the certificate file has the label "X509 CERTIFICATE", use the label "CERTIFICATE"`,
+		},
+		{
+			name: "TRUSTED CERTIFICATE label", certPath: trustedLabelCert, keyPath: trustedLabelKey,
+			wantErr: `PEM block 2 in the certificate file has the label "TRUSTED CERTIFICATE", use the label "CERTIFICATE"`,
+		},
+		{
+			name: "private key in tls.crt", certPath: combinedCert, keyPath: combinedKey, key: combined,
+			wantLines: []string{
+				fmt.Sprintf(`certificate 1 (signing CA): subject="CN=issuing.example.org" notAfter=%s`, format(issuing.cert.NotAfter)),
+				fmt.Sprintf(`certificate 2: subject="CN=intermediate.example.org" notAfter=%s`, format(intermediate.cert.NotAfter)),
+				fmt.Sprintf(`certificate 3: subject="CN=root.example.org" notAfter=%s`, format(root.cert.NotAfter)),
+				fmt.Sprintf("earliest expiry: %s (certificate 1), remaining 240h0m0s", format(issuing.cert.NotAfter)),
+				"result: the signer accepts the CA files",
+			},
 		},
 		{
 			name: "key does not match", certPath: mismatchCert, keyPath: mismatchKey, key: mismatch,

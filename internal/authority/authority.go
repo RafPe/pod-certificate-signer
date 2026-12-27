@@ -219,15 +219,16 @@ func (ca *CertificateAuthority) load() (bool, error) {
 		return false, wrap(fmt.Errorf("load key pair: %w", err))
 	}
 
+	// tls.X509KeyPair skips a block that it cannot decode or whose label is
+	// not CERTIFICATE, so a damaged issuer would silently disappear from the
+	// chain. The check runs first, so that its error names the block.
+	if err := checkCertificatePEM(certPEM); err != nil {
+		return false, wrap(err)
+	}
+
 	keyPair, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
 		return false, wrap(fmt.Errorf("load key pair: %w", err))
-	}
-
-	// tls.X509KeyPair skips a block that it cannot decode, so a damaged
-	// issuer would silently disappear from the chain.
-	if err := checkCertificatePEM(certPEM); err != nil {
-		return false, wrap(err)
 	}
 
 	caCert, err := x509.ParseCertificate(keyPair.Certificate[0])
@@ -421,11 +422,21 @@ func readFileLimited(path string, limit int64) ([]byte, error) {
 	return data, nil
 }
 
+// alternateCertificateLabels are the PEM labels other than CERTIFICATE that
+// OpenSSL reads as a certificate.
+var alternateCertificateLabels = []string{"X509 CERTIFICATE", "TRUSTED CERTIFICATE"}
+
 // checkCertificatePEM reports whether every PEM block in data decodes and is
-// complete. pem.Decode skips text that it cannot decode, including a block
-// with bad base64 or without an END line, so the check counts the BEGIN
-// markers in the text that each decoded block consumed: more than one means
-// that a block was skipped. Text between blocks, without a marker, is allowed.
+// complete, and whether every certificate block uses the label CERTIFICATE.
+// pem.Decode skips text that it cannot decode, including a block with bad
+// base64 or without an END line, so the check counts the BEGIN markers in the
+// text that each decoded block consumed: more than one means that a block was
+// skipped. Text between blocks, without a marker, is allowed.
+//
+// OpenSSL reads the labels in alternateCertificateLabels as certificates, and
+// tls.X509KeyPair skips them, so an issuer with such a label would disappear
+// from the chain. Other labels, for example the private key of a combined
+// file, lose no certificate and are skipped as before.
 func checkCertificatePEM(data []byte) error {
 	begin, end := []byte("-----BEGIN"), []byte("-----END")
 	for n := 1; ; n++ {
@@ -440,6 +451,9 @@ func checkCertificatePEM(data []byte) error {
 		consumed := data[:len(data)-len(rest)]
 		if bytes.Count(consumed, begin) != 1 || bytes.Count(consumed, end) != 1 {
 			return fmt.Errorf("PEM block %d in the certificate file is damaged or incomplete", n)
+		}
+		if slices.Contains(alternateCertificateLabels, block.Type) {
+			return fmt.Errorf("PEM block %d in the certificate file has the label %q, use the label \"CERTIFICATE\"", n, block.Type)
 		}
 		data = rest
 	}

@@ -10,7 +10,9 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net/url"
@@ -545,5 +547,80 @@ func TestIsSelfSignedRecognisesAnRSASHA1Root(t *testing.T) {
 	}
 	if !isSelfSigned(cert) {
 		t.Fatal("isSelfSigned did not report an RSA root with a SHA-1 self-signature")
+	}
+}
+
+// OpenSSL reads a block with the label X509 CERTIFICATE or TRUSTED CERTIFICATE
+// as a certificate. tls.X509KeyPair skips it, so the issuer would disappear
+// from the chain. Such a block is refused at startup and on a reload, and the
+// reload is recorded as failed.
+func TestLoadRefusesAlternateCertificateLabels(t *testing.T) {
+	pki := newThreeLevel(t)
+	for _, label := range []string{"X509 CERTIFICATE", "TRUSTED CERTIFICATE"} {
+		relabeled := pem.EncodeToMemory(&pem.Block{Type: label, Bytes: pki.intermediate.cert.Raw})
+		for layout, certPEM := range map[string][]byte{
+			// Without the check, Go reads the signing CA alone and the chain
+			// loses the intermediate without an error.
+			"last block":            bytes.Join([][]byte{pemOf(pki.issuing.cert), relabeled}, nil),
+			"block before the root": bytes.Join([][]byte{pemOf(pki.issuing.cert), relabeled, pemOf(pki.root.cert)}, nil),
+		} {
+			t.Run(label+"/"+layout, func(t *testing.T) {
+				testAlternateCertificateLabel(t, pki, label, certPEM)
+			})
+		}
+	}
+}
+
+// testAlternateCertificateLabel expects certPEM, with a relabeled block 2, to
+// be refused at startup and on a reload, and the reload to count as failed.
+func testAlternateCertificateLabel(t *testing.T, pki threeLevel, label string, certPEM []byte) {
+	t.Helper()
+	want := fmt.Sprintf("PEM block 2 in the certificate file has the label %q", label)
+	expectRefusedAtStartupAndOnReload(t, pki, pki.issuing.key, certPEM, want)
+
+	t.Run("recorded reload", func(t *testing.T) {
+		dir := t.TempDir()
+		certPath, keyPath := writeChainFiles(t, dir, pki.issuing.key, pki.issuing.cert, pki.intermediate.cert)
+		ca, err := New(certPath, keyPath)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		expiry := ca.CertificateNotAfter()
+		if err := os.WriteFile(certPath, certPEM, 0o600); err != nil {
+			t.Fatalf("write tls.crt: %v", err)
+		}
+		_, failures, err := ca.attemptReload()
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("attemptReload error = %v, want it to contain %q", err, want)
+		}
+		if failures != 1 {
+			t.Errorf("failures = %d, want 1", failures)
+		}
+		if got := ca.CertificateNotAfter(); !got.Equal(expiry) {
+			t.Errorf("CertificateNotAfter = %v after the refused reload, want %v", got, expiry)
+		}
+	})
+}
+
+// A private key in tls.crt, as in a combined file, loses no certificate. 3.2.1
+// accepted it, and load accepts it too.
+func TestLoadAcceptsPrivateKeyInCertificateFile(t *testing.T) {
+	pki := newThreeLevel(t)
+	certPath, keyPath := writeChainFiles(t, t.TempDir(), pki.issuing.key)
+	keyDER, err := x509.MarshalECPrivateKey(pki.issuing.key)
+	if err != nil {
+		t.Fatalf("marshal key: %v", err)
+	}
+	certPEM := append(pemOf(pki.issuing.cert, pki.intermediate.cert, pki.root.cert),
+		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})...)
+	if err := os.WriteFile(certPath, certPEM, 0o600); err != nil {
+		t.Fatalf("write tls.crt: %v", err)
+	}
+	ca, err := New(certPath, keyPath)
+	if err != nil {
+		t.Fatalf("New refused a private key in tls.crt: %v", err)
+	}
+	if got := len(ca.Certificates()); got != 3 {
+		t.Fatalf("Certificates() has %d entries, want 3", got)
 	}
 }
